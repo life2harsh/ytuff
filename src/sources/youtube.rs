@@ -92,23 +92,6 @@ pub struct YouTubeClient {
     inflight: Mutex<HashMap<String, Arc<InFlightResolve>>>,
 }
 
-impl Clone for YouTubeClient {
-    fn clone(&self) -> Self {
-        let audio_cache = lock(&self.audio_cache);
-        Self {
-            http: self.http.clone(),
-            media_http: self.media_http.clone(),
-            session: Mutex::new(lock(&self.session).clone()),
-            stream_cache: Mutex::new(lock(&self.stream_cache).clone()),
-            audio_cache: Mutex::new(AudioCacheState {
-                map: audio_cache.map.clone(),
-                order: audio_cache.order.clone(),
-            }),
-            inflight: Mutex::new(HashMap::new()),
-        }
-    }
-}
-
 #[derive(Clone)]
 struct SessionState {
     ql: Ql,
