@@ -13,7 +13,8 @@ use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const API_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -28,6 +29,7 @@ const SEARCH_SONGS_FILTER: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
 const VISITOR_PREFIXES: [&str; 2] = ["Cgt", "Cgs"];
 const STREAM_DOWNLOAD_CHUNK_BYTES: u64 = 1024 * 1024 * 2;
 const YT_DLP_TIMEOUT_SECS: u64 = 30;
+const INFLIGHT_WAIT_TIMEOUT_SECS: u64 = YT_DLP_TIMEOUT_SECS + 30;
 const HOME_BROWSE_ID: &str = "FEmusic_home";
 const LIBRARY_PLAYLISTS_BROWSE_ID: &str = "FEmusic_liked_playlists";
 
@@ -79,17 +81,62 @@ struct AccountInfo {
     _channel_handle: Option<String>,
 }
 
-#[derive(Clone)]
+// Lock ordering invariant: never acquire `inflight` while holding `session` or `stream_cache`.
+// Valid nested order is `inflight` -> `session` / `stream_cache`.
 pub struct YouTubeClient {
     http: Client,
     media_http: Client,
-    visitor_data: Option<String>,
-    stream_cache: HashMap<String, CachedStream>,
-    audio_cache: HashMap<String, Vec<u8>>,
-    audio_cache_order: Vec<String>,
+    session: Mutex<SessionState>,
+    stream_cache: Mutex<HashMap<String, CachedStream>>,
+    audio_cache: Mutex<AudioCacheState>,
+    inflight: Mutex<HashMap<String, Arc<InFlightResolve>>>,
+}
+
+impl Clone for YouTubeClient {
+    fn clone(&self) -> Self {
+        let audio_cache = lock(&self.audio_cache);
+        Self {
+            http: self.http.clone(),
+            media_http: self.media_http.clone(),
+            session: Mutex::new(lock(&self.session).clone()),
+            stream_cache: Mutex::new(lock(&self.stream_cache).clone()),
+            audio_cache: Mutex::new(AudioCacheState {
+                map: audio_cache.map.clone(),
+                order: audio_cache.order.clone(),
+            }),
+            inflight: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SessionState {
+    ql: Ql,
     cookie_header: Option<String>,
     auth_user: Option<String>,
-    ql: Ql,
+    visitor_data: Option<String>,
+    generation: u64,
+}
+
+#[derive(Clone, Default)]
+struct AuthSnapshot {
+    cookie_header: Option<String>,
+    auth_user: Option<String>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[derive(Default)]
+struct AudioCacheState {
+    map: HashMap<String, Vec<u8>>,
+    order: Vec<String>,
+}
+
+struct InFlightResolve {
+    result: Mutex<Option<Result<CachedStream, String>>>,
+    cv: Condvar,
 }
 
 #[derive(Clone, Debug)]
@@ -355,25 +402,75 @@ impl YouTubeClient {
         Self {
             http,
             media_http,
-            visitor_data: None,
-            stream_cache: HashMap::new(),
-            audio_cache: HashMap::new(),
-            audio_cache_order: Vec::new(),
-            cookie_header: None,
-            auth_user: None,
-            ql,
+            session: Mutex::new(SessionState {
+                ql,
+                cookie_header: None,
+                auth_user: None,
+                visitor_data: None,
+                generation: 0,
+            }),
+            stream_cache: Mutex::new(HashMap::new()),
+            audio_cache: Mutex::new(AudioCacheState::default()),
+            inflight: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn set_cookie_header(&mut self, cookie_header: Option<String>) {
-        self.cookie_header = cookie_header.filter(|value| !value.trim().is_empty());
+    pub fn set_cookie_header(&self, cookie_header: Option<String>) {
+        lock(&self.session).cookie_header = cookie_header.filter(|value| !value.trim().is_empty());
     }
 
-    pub fn set_auth_user(&mut self, auth_user: Option<String>) {
-        self.auth_user = auth_user.filter(|value| !value.trim().is_empty());
+    pub fn set_auth_user(&self, auth_user: Option<String>) {
+        lock(&self.session).auth_user = auth_user.filter(|value| !value.trim().is_empty());
     }
 
-    pub fn state(&mut self) -> ScState {
+    pub fn set_quality(&self, ql: Ql) {
+        let changed = {
+            let mut session = lock(&self.session);
+            if session.ql == ql {
+                false
+            } else {
+                session.ql = ql;
+                session.generation = session.generation.wrapping_add(1);
+                true
+            }
+        };
+        if changed {
+            self.clear_caches();
+        }
+    }
+
+    pub fn apply_session(&self, cookie_header: Option<String>, auth_user: Option<String>) {
+        {
+            let mut session = lock(&self.session);
+            session.cookie_header = cookie_header.filter(|value| !value.trim().is_empty());
+            session.auth_user = auth_user.filter(|value| !value.trim().is_empty());
+            session.visitor_data = None;
+            session.generation = session.generation.wrapping_add(1);
+        }
+        self.clear_caches();
+    }
+
+    pub fn clear_session(&self) {
+        self.apply_session(None, None);
+    }
+
+    fn clear_caches(&self) {
+        let mut inflight = lock(&self.inflight);
+        inflight.clear();
+        lock(&self.stream_cache).clear();
+        *lock(&self.audio_cache) = AudioCacheState::default();
+    }
+
+    fn quality(&self) -> Ql {
+        lock(&self.session).ql
+    }
+
+    fn session_generation(&self) -> u64 {
+        lock(&self.session).generation
+    }
+
+    pub fn state(&self) -> ScState {
+        let ql = self.quality().as_str().to_string();
         match self.ensure_visitor_data() {
             Ok(_) => {
                 let mut state = ScState {
@@ -381,10 +478,10 @@ impl YouTubeClient {
                     user: false,
                     name: None,
                     msg: None,
-                    ql: self.ql.as_str().to_string(),
+                    ql,
                 };
 
-                if self.cookie_header.is_some() {
+                if self.authenticated() {
                     match self.account_info() {
                         Ok(info) => {
                             state.user = true;
@@ -405,32 +502,41 @@ impl YouTubeClient {
                 user: false,
                 name: None,
                 msg: Some(err.to_string()),
-                ql: self.ql.as_str().to_string(),
+                ql,
             },
         }
     }
 
-    pub fn login(&mut self) -> Result<ScState> {
-        self.visitor_data = None;
-        if self.cookie_header.is_some() {
-            let _ = self.account_info()?;
+    pub fn login(&self) -> Result<ScState> {
+        lock(&self.session).visitor_data = None;
+        let ql = self.quality().as_str().to_string();
+        if self.authenticated() {
+            let info = self.account_info()?;
+            Ok(ScState {
+                ready: true,
+                user: true,
+                name: Some(info.name),
+                msg: None,
+                ql,
+            })
         } else {
             let _ = self.ensure_visitor_data()?;
+            Ok(ScState {
+                ready: true,
+                user: false,
+                name: None,
+                msg: None,
+                ql,
+            })
         }
+    }
+
+    pub fn logout(&self) -> Result<ScState> {
+        self.clear_session();
         Ok(self.state())
     }
 
-    pub fn logout(&mut self) -> Result<ScState> {
-        self.visitor_data = None;
-        self.stream_cache.clear();
-        self.audio_cache.clear();
-        self.audio_cache_order.clear();
-        self.cookie_header = None;
-        self.auth_user = None;
-        Ok(self.state())
-    }
-
-    pub fn search(&mut self, q: &str, lim: usize) -> Result<Vec<Track>> {
+    pub fn search(&self, q: &str, lim: usize) -> Result<Vec<Track>> {
         let q = q.trim();
         if q.is_empty() {
             return Ok(Vec::new());
@@ -444,7 +550,7 @@ impl YouTubeClient {
         Ok(parse_search_results(&rsp, lim))
     }
 
-    pub fn search_catalog(&mut self, q: &str, lim: usize) -> Result<Vec<Track>> {
+    pub fn search_catalog(&self, q: &str, lim: usize) -> Result<Vec<Track>> {
         let q = q.trim();
         if q.is_empty() {
             return Ok(Vec::new());
@@ -458,7 +564,7 @@ impl YouTubeClient {
         Ok(parse_search_results(&rsp, lim))
     }
 
-    pub fn search_suggestions(&mut self, q: &str, lim: usize) -> Result<Vec<String>> {
+    pub fn search_suggestions(&self, q: &str, lim: usize) -> Result<Vec<String>> {
         let q = q.trim();
         if q.is_empty() {
             return Ok(Vec::new());
@@ -473,7 +579,7 @@ impl YouTubeClient {
         Ok(parse_search_suggestions(&rsp, lim))
     }
 
-    fn search_request(&mut self, q: &str, params: Option<&str>) -> Result<Value> {
+    fn search_request(&self, q: &str, params: Option<&str>) -> Result<Value> {
         let mut body = json!({
             "query": q,
         });
@@ -484,7 +590,15 @@ impl YouTubeClient {
     }
 
     pub fn authenticated(&self) -> bool {
-        self.cookie_header.is_some()
+        lock(&self.session).cookie_header.is_some()
+    }
+
+    fn auth_snapshot(&self) -> AuthSnapshot {
+        let session = lock(&self.session);
+        AuthSnapshot {
+            cookie_header: session.cookie_header.clone(),
+            auth_user: session.auth_user.clone(),
+        }
     }
 
     fn stream_headers(
@@ -499,15 +613,15 @@ impl YouTubeClient {
         ];
 
         if include_auth {
-            if let Some(cookie) = self.cookie_header.as_ref() {
-                headers.push(("Cookie".to_string(), cookie.clone()));
+            if let Some(cookie) = self.auth_snapshot().cookie_header {
+                headers.push(("Cookie".to_string(), cookie));
             }
         }
 
         headers
     }
 
-    pub fn account_feed(&mut self, home_limit: usize, playlist_limit: usize) -> Result<Vec<Track>> {
+    pub fn account_feed(&self, home_limit: usize, playlist_limit: usize) -> Result<Vec<Track>> {
         let mut items = self.home_feed(home_limit)?;
         if self.authenticated() {
             if let Ok(playlists) = self.library_playlists(playlist_limit) {
@@ -521,18 +635,18 @@ impl YouTubeClient {
         Ok(items)
     }
 
-    pub fn home_feed(&mut self, limit: usize) -> Result<Vec<Track>> {
+    pub fn home_feed(&self, limit: usize) -> Result<Vec<Track>> {
         let rsp = self.browse(json!({ "browseId": HOME_BROWSE_ID }))?;
         Ok(parse_home_feed(&rsp, limit))
     }
 
-    pub fn library_playlists(&mut self, limit: usize) -> Result<Vec<Track>> {
+    pub fn library_playlists(&self, limit: usize) -> Result<Vec<Track>> {
         self.ensure_authenticated_action("library playlists")?;
         let rsp = self.browse(json!({ "browseId": LIBRARY_PLAYLISTS_BROWSE_ID }))?;
         Ok(parse_library_playlists(&rsp, limit))
     }
 
-    pub fn like_song(&mut self, video_id: &str) -> Result<()> {
+    pub fn like_song(&self, video_id: &str) -> Result<()> {
         self.ensure_authenticated_action("like songs")?;
         let video_id = video_id.trim();
         if video_id.is_empty() {
@@ -550,7 +664,7 @@ impl YouTubeClient {
         Ok(())
     }
 
-    pub fn browse_page(&mut self, browse_id: &str, limit: usize) -> Result<(String, Vec<Track>)> {
+    pub fn browse_page(&self, browse_id: &str, limit: usize) -> Result<(String, Vec<Track>)> {
         let browse_id = normalize_browse_id(browse_id);
         let rsp = self.browse(json!({ "browseId": browse_id }))?;
         if is_artist_page(&rsp) {
@@ -565,7 +679,7 @@ impl YouTubeClient {
         Ok((title, parse_home_feed(&rsp, limit)))
     }
 
-    pub fn watch_next(&mut self, seed: &Track, limit: usize) -> Result<Vec<Track>> {
+    pub fn watch_next(&self, seed: &Track, limit: usize) -> Result<Vec<Track>> {
         if !seed.is_playable_remote() {
             return Ok(Vec::new());
         }
@@ -591,7 +705,7 @@ impl YouTubeClient {
         Ok(parse_watch_next_tracks(&rsp, &seed.id, limit))
     }
 
-    pub fn resolve(&mut self, url: &str) -> Result<Option<Track>> {
+    pub fn resolve(&self, url: &str) -> Result<Option<Track>> {
         let video_id = match extract_video_id(url) {
             Some(id) => id,
             None => return Ok(None),
@@ -601,7 +715,7 @@ impl YouTubeClient {
         Ok(Some(track_from_player(&video_id, &player)))
     }
 
-    pub fn stream(&mut self, tr: &Track) -> Result<ScStream> {
+    pub fn stream(&self, tr: &Track) -> Result<ScStream> {
         if !tr.is_sc() {
             return Err(anyhow!("Track is not from YouTube"));
         }
@@ -610,23 +724,142 @@ impl YouTubeClient {
             return Err(anyhow!("This YouTube track is blocked"));
         }
 
-        if let Some(cached) = self.stream_cache.get(&tr.id) {
-            if cached.expires_at > now() + 30 {
-                return Ok(ScStream {
-                    url: cached.url.clone(),
-                    duration_secs: cached.duration_secs.or(tr.dur),
-                    headers: cached.headers.clone(),
-                });
-            }
+        if let Some(cached) = self.cached_stream(&tr.id) {
+            return Ok(ScStream {
+                url: cached.url,
+                duration_secs: cached.duration_secs.or(tr.dur),
+                headers: cached.headers,
+            });
         }
 
         let video_id = tr
             .id
             .strip_prefix("yt:")
             .or_else(|| tr.id.strip_prefix("sc:"))
-            .unwrap_or(tr.id.as_str());
+            .unwrap_or(tr.id.as_str())
+            .to_string();
 
-        let resolved = match self.resolve_stream_with_legacy_pipeline(video_id) {
+        let cached = self.resolve_stream_deduped(&tr.id, &video_id)?;
+        let duration_secs = cached.duration_secs.or(tr.dur);
+        Ok(ScStream {
+            url: cached.url,
+            duration_secs,
+            headers: cached.headers,
+        })
+    }
+
+    fn cached_stream(&self, track_id: &str) -> Option<CachedStream> {
+        let cache = lock(&self.stream_cache);
+        cache
+            .get(track_id)
+            .and_then(|cached| (cached.expires_at > now() + 30).then(|| cached.clone()))
+    }
+
+    fn resolve_stream_deduped(&self, track_id: &str, video_id: &str) -> Result<CachedStream> {
+        struct InflightGuard<'a> {
+            client: &'a YouTubeClient,
+            track_id: &'a str,
+            slot: Arc<InFlightResolve>,
+            done: bool,
+        }
+
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    *lock(&self.slot.result) = Some(Err("stream resolve aborted".to_string()));
+                    self.slot.cv.notify_all();
+                }
+                let mut inflight = lock(&self.client.inflight);
+                if inflight
+                    .get(self.track_id)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+                {
+                    inflight.remove(self.track_id);
+                }
+            }
+        }
+
+        let slot = {
+            let mut inflight = lock(&self.inflight);
+            if let Some(cached) = self.cached_stream(track_id) {
+                return Ok(cached);
+            }
+            if let Some(existing) = inflight.get(track_id) {
+                Arc::clone(existing)
+            } else {
+                let slot = Arc::new(InFlightResolve {
+                    result: Mutex::new(None),
+                    cv: Condvar::new(),
+                });
+                inflight.insert(track_id.to_string(), Arc::clone(&slot));
+                let session_gen = self.session_generation();
+                drop(inflight);
+
+                let mut guard = InflightGuard {
+                    client: self,
+                    track_id,
+                    slot: Arc::clone(&slot),
+                    done: false,
+                };
+
+                let resolved = self.resolve_stream_uncached(video_id);
+                {
+                    let mut result = lock(&slot.result);
+                    // Waiters receive a flattened error string because anyhow::Error is not Clone.
+                    *result = Some(match &resolved {
+                        Ok(stream) => Ok(stream.clone()),
+                        Err(err) => Err(format!("{err:#}")),
+                    });
+                    slot.cv.notify_all();
+                    guard.done = true;
+                }
+
+                if let Ok(cached) = &resolved {
+                    // Holding `inflight` while checking `session_generation()` and inserting into
+                    // `stream_cache` follows the `inflight -> session / stream_cache` lock order
+                    // and serializes with `clear_caches()` / `invalidate_stream()`.
+                    let inflight = lock(&self.inflight);
+                    let still_current = inflight
+                        .get(track_id)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &slot))
+                        && self.session_generation() == session_gen;
+                    if still_current {
+                        lock(&self.stream_cache).insert(track_id.to_string(), cached.clone());
+                    }
+                }
+
+                drop(guard);
+                return resolved;
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(INFLIGHT_WAIT_TIMEOUT_SECS);
+        let mut result = lock(&slot.result);
+        while result.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(anyhow!("Timed out waiting for YouTube stream resolution"));
+            };
+            let (guard, _) = slot
+                .cv
+                .wait_timeout(result, remaining)
+                .unwrap_or_else(|err| err.into_inner());
+            result = guard;
+        }
+        match result
+            .as_ref()
+            .expect("in-flight resolve finished without a result")
+        {
+            Ok(stream) => Ok(stream.clone()),
+            Err(err) => Err(anyhow!(err.clone())),
+        }
+    }
+
+    fn resolve_stream_uncached(&self, video_id: &str) -> Result<CachedStream> {
+        if std::env::var_os("YTUFF_FORCE_YTDLP").is_some() {
+            return self.resolve_stream_with_ytdlp(video_id);
+        }
+
+        match self.resolve_stream_with_legacy_pipeline(video_id) {
             Ok(stream) => Ok(stream),
             Err(legacy_err) if std::env::var_os("YTUFF_NATIVE_ONLY").is_some() => {
                 Err(anyhow!("Native-only YouTube resolution failed: {legacy_err:#}"))
@@ -637,31 +870,27 @@ impl YouTubeClient {
                     "YouTube stream resolution failed. Native clients: {legacy_err:#}. yt-dlp fallback: {ytdlp_err:#}"
                 )),
             },
-        };
-
-        match resolved {
-            Ok(cached) => {
-                let duration_secs = cached.duration_secs.or(tr.dur);
-                self.stream_cache.insert(tr.id.clone(), cached.clone());
-                Ok(ScStream {
-                    url: cached.url,
-                    duration_secs,
-                    headers: cached.headers,
-                })
-            }
-            Err(err) => Err(err),
         }
     }
 
-    pub fn invalidate_stream(&mut self, track_id: &str) {
-        self.stream_cache.remove(track_id);
-        self.audio_cache.remove(track_id);
-        self.audio_cache_order.retain(|id| id != track_id);
+    pub fn invalidate_stream(&self, track_id: &str) {
+        let mut inflight = lock(&self.inflight);
+        inflight.remove(track_id);
+        lock(&self.stream_cache).remove(track_id);
+        let mut audio = lock(&self.audio_cache);
+        audio.map.remove(track_id);
+        audio.order.retain(|id| id != track_id);
     }
 
-    pub fn take_cached_audio(&mut self, track_id: &str) -> Option<Vec<u8>> {
-        self.audio_cache_order.retain(|id| id != track_id);
-        self.audio_cache.remove(track_id)
+    pub fn take_cached_audio(&self, track_id: &str) -> Option<Vec<u8>> {
+        let mut audio = lock(&self.audio_cache);
+        audio.order.retain(|id| id != track_id);
+        audio.map.remove(track_id)
+    }
+
+    #[cfg(test)]
+    fn insert_stream_cache_for_test(&self, track_id: &str, cached: CachedStream) {
+        lock(&self.stream_cache).insert(track_id.to_string(), cached);
     }
 
     pub fn download_stream(&self, url: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
@@ -691,8 +920,8 @@ impl YouTubeClient {
             .to_vec())
     }
 
-    fn resolve_stream_with_legacy_pipeline(&mut self, video_id: &str) -> Result<CachedStream> {
-        let visitor = self.ensure_visitor_data()?.to_string();
+    fn resolve_stream_with_legacy_pipeline(&self, video_id: &str) -> Result<CachedStream> {
+        let visitor = self.ensure_visitor_data()?;
         let data_sync_id = self.stream_data_sync_id();
         let mut last_error: Option<anyhow::Error> = None;
         let mut attempts = Vec::new();
@@ -754,7 +983,7 @@ impl YouTubeClient {
                         continue;
                     }
 
-                    if let Some(choice) = pick_audio_stream(&json, self.ql) {
+                    if let Some(choice) = pick_audio_stream(&json, self.quality()) {
                         let headers = self.stream_headers(
                             client.user_agent(),
                             VIDEO_REFERER,
@@ -896,7 +1125,8 @@ impl YouTubeClient {
     }
 
     fn write_ytdlp_cookie_file(&self) -> Result<Option<std::path::PathBuf>> {
-        let Some(cookie_header) = self.cookie_header.as_deref() else {
+        let auth = self.auth_snapshot();
+        let Some(cookie_header) = auth.cookie_header.as_deref() else {
             return Ok(None);
         };
 
@@ -924,7 +1154,7 @@ impl YouTubeClient {
     }
 
     fn ytdlp_format_selector(&self) -> &'static str {
-        match self.ql {
+        match self.quality() {
             Ql::Low => {
                 "bestaudio[ext=m4a][abr<=96]/bestaudio[abr<=96]/bestaudio[ext=m4a]/bestaudio"
             }
@@ -935,44 +1165,53 @@ impl YouTubeClient {
         }
     }
 
-    fn ensure_visitor_data(&mut self) -> Result<&str> {
-        if self.visitor_data.is_none() {
-            let txt = self
-                .with_auth(self.http.get("https://music.youtube.com/sw.js_data"), false)
-                .send()?
-                .error_for_status()?
-                .text()?;
+    fn ensure_visitor_data(&self) -> Result<String> {
+        let session_gen = {
+            let session = lock(&self.session);
+            if let Some(visitor) = session.visitor_data.as_ref() {
+                return Ok(visitor.clone());
+            }
+            session.generation
+        };
 
-            let data: Value =
-                serde_json::from_str(txt.strip_prefix(")]}'").unwrap_or(txt.as_str()))
-                    .context("Could not parse YouTube visitor data payload")?;
+        let txt = self
+            .with_auth(self.http.get("https://music.youtube.com/sw.js_data"), false)
+            .send()?
+            .error_for_status()?
+            .text()?;
 
-            let visitor = data
-                .get(0)
-                .and_then(|v| v.get(2))
-                .and_then(Value::as_array)
-                .and_then(|items| {
-                    items.iter().find_map(|item| {
-                        item.as_str().and_then(|candidate| {
-                            VISITOR_PREFIXES
-                                .iter()
-                                .any(|prefix| candidate.starts_with(prefix))
-                                .then(|| candidate.to_string())
-                        })
+        let data: Value = serde_json::from_str(txt.strip_prefix(")]}'").unwrap_or(txt.as_str()))
+            .context("Could not parse YouTube visitor data payload")?;
+
+        let visitor = data
+            .get(0)
+            .and_then(|v| v.get(2))
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items.iter().find_map(|item| {
+                    item.as_str().and_then(|candidate| {
+                        VISITOR_PREFIXES
+                            .iter()
+                            .any(|prefix| candidate.starts_with(prefix))
+                            .then(|| candidate.to_string())
                     })
                 })
-                .context("Could not extract YouTube visitor data")?;
+            })
+            .context("Could not extract YouTube visitor data")?;
 
-            self.visitor_data = Some(visitor);
+        let mut session = lock(&self.session);
+        if session.generation != session_gen {
+            return Ok(visitor);
         }
-
-        self.visitor_data
-            .as_deref()
-            .context("YouTube visitor data was not initialized")
+        if let Some(existing) = session.visitor_data.as_ref() {
+            return Ok(existing.clone());
+        }
+        session.visitor_data = Some(visitor.clone());
+        Ok(visitor)
     }
 
-    fn fetch_player_metadata(&mut self, video_id: &str) -> Result<Value> {
-        let visitor = self.ensure_visitor_data()?.to_string();
+    fn fetch_player_metadata(&self, video_id: &str) -> Result<Value> {
+        let visitor = self.ensure_visitor_data()?;
         let mut last_error: Option<anyhow::Error> = None;
 
         for client in PlaybackClient::candidates(self.authenticated()) {
@@ -1148,8 +1387,8 @@ impl YouTubeClient {
         Ok(out)
     }
 
-    fn account_info(&mut self) -> Result<AccountInfo> {
-        let visitor = self.ensure_visitor_data()?.to_string();
+    fn account_info(&self) -> Result<AccountInfo> {
+        let visitor = self.ensure_visitor_data()?;
         let body = json!({
             "context": {
                 "client": {
@@ -1198,16 +1437,16 @@ impl YouTubeClient {
         })
     }
 
-    fn browse(&mut self, body: Value) -> Result<Value> {
+    fn browse(&self, body: Value) -> Result<Value> {
         self.web_remix_request("browse", body)
     }
 
-    fn next(&mut self, body: Value) -> Result<Value> {
+    fn next(&self, body: Value) -> Result<Value> {
         self.web_remix_request("next", body)
     }
 
-    fn web_remix_request(&mut self, endpoint: &str, mut body: Value) -> Result<Value> {
-        let visitor = self.ensure_visitor_data()?.to_string();
+    fn web_remix_request(&self, endpoint: &str, mut body: Value) -> Result<Value> {
+        let visitor = self.ensure_visitor_data()?;
         body["context"] = json!({
             "client": {
                 "clientName": "WEB_REMIX",
@@ -1265,15 +1504,18 @@ impl YouTubeClient {
         login_supported: bool,
     ) -> reqwest::blocking::RequestBuilder {
         let mut builder = builder;
+        let auth = self.auth_snapshot();
 
         if login_supported {
-            if let Some(cookie) = self.cookie_header.as_ref() {
+            if let Some(cookie) = auth.cookie_header.as_ref() {
                 builder = builder.header("Cookie", cookie);
             }
-            let auth_user = self.auth_user.as_deref().unwrap_or("0");
+            let auth_user = auth.auth_user.as_deref().unwrap_or("0");
             builder = builder.header("X-Goog-AuthUser", auth_user);
-            if let Some(auth) = self.sapisid_hash(VIDEO_ORIGIN) {
-                builder = builder.header("Authorization", auth);
+            if let Some(auth_header) =
+                sapisid_hash_from_cookie(auth.cookie_header.as_deref(), VIDEO_ORIGIN)
+            {
+                builder = builder.header("Authorization", auth_header);
             }
         }
 
@@ -1286,7 +1528,7 @@ impl YouTubeClient {
     ) -> reqwest::blocking::RequestBuilder {
         let mut builder = builder;
 
-        if let Some(cookie) = self.cookie_header.as_ref() {
+        if let Some(cookie) = self.auth_snapshot().cookie_header {
             builder = builder.header("Cookie", cookie);
         }
 
@@ -1294,7 +1536,7 @@ impl YouTubeClient {
     }
 
     fn stream_data_sync_id(&self) -> Option<String> {
-        let cookie_map = parse_cookie_header(self.cookie_header.as_deref()?);
+        let cookie_map = parse_cookie_header(self.auth_snapshot().cookie_header.as_deref()?);
         let raw = cookie_map.get("DATASYNC_ID")?.trim();
         if raw.is_empty() {
             return None;
@@ -1316,31 +1558,34 @@ impl YouTubeClient {
         origin: &str,
     ) -> reqwest::blocking::RequestBuilder {
         let mut builder = builder;
+        let auth = self.auth_snapshot();
 
-        if let Some(cookie) = self.cookie_header.as_ref() {
+        if let Some(cookie) = auth.cookie_header.as_ref() {
             builder = builder.header("Cookie", cookie);
-            let auth_user = self.auth_user.as_deref().unwrap_or("0");
+            let auth_user = auth.auth_user.as_deref().unwrap_or("0");
             builder = builder.header("X-Goog-AuthUser", auth_user);
         }
 
         if login {
-            if let Some(auth) = self.sapisid_hash(origin) {
-                builder = builder.header("Authorization", auth);
+            if let Some(auth_header) =
+                sapisid_hash_from_cookie(auth.cookie_header.as_deref(), origin)
+            {
+                builder = builder.header("Authorization", auth_header);
             }
         }
 
         builder
     }
+}
 
-    fn sapisid_hash(&self, origin: &str) -> Option<String> {
-        let cookie_map = parse_cookie_header(self.cookie_header.as_deref()?);
-        let sapisid = cookie_map
-            .get("SAPISID")
-            .or_else(|| cookie_map.get("__Secure-3PAPISID"))?;
-        let now = now();
-        let hash = sha1_hex(&format!("{now} {sapisid} {origin}"));
-        Some(format!("SAPISIDHASH {now}_{hash}"))
-    }
+fn sapisid_hash_from_cookie(cookie_header: Option<&str>, origin: &str) -> Option<String> {
+    let cookie_map = parse_cookie_header(cookie_header?);
+    let sapisid = cookie_map
+        .get("SAPISID")
+        .or_else(|| cookie_map.get("__Secure-3PAPISID"))?;
+    let now = now();
+    let hash = sha1_hex(&format!("{now} {sapisid} {origin}"));
+    Some(format!("SAPISIDHASH {now}_{hash}"))
 }
 
 fn parse_ytdlp_headers(line: &str) -> Option<Vec<(String, String)>> {
@@ -2913,7 +3158,7 @@ mod tests {
     #[test]
     #[ignore = "live network smoke test for YouTube playback decoding"]
     fn live_mp4_decode_smoke() {
-        let mut client = YouTubeClient::new(Ql::Low);
+        let client = YouTubeClient::new(Ql::Low);
         let track = client
             .resolve("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
             .expect("resolve should succeed")
@@ -2925,5 +3170,284 @@ mod tests {
         let (_, _, samples) = decode_m4a_bytes(bytes).expect("returned bytes should decode");
 
         assert!(samples.len() >= 64, "decoder should yield samples");
+    }
+
+    #[cfg(unix)]
+    fn install_fake_ytdlp(
+        bin_dir: &std::path::Path,
+        sleep_secs: u64,
+        counter_path: &std::path::Path,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = bin_dir.join("yt-dlp");
+        let body = format!(
+            "#!/bin/sh\ncounter=\"{counter}\"\nsleep_secs=\"{sleep}\"\nif [ -f \"$counter\" ]; then\n  count=$(cat \"$counter\")\nelse\n  count=0\nfi\necho $((count + 1)) > \"$counter\"\nsleep \"$sleep_secs\"\necho \"https://example.com/audio?expire=9999999999&dur=120\"\necho '{{\"User-Agent\":\"test\",\"Referer\":\"https://www.youtube.com/\"}}'\n",
+            counter = counter_path.display(),
+            sleep = sleep_secs,
+        );
+        fs::write(&script, body).expect("write fake yt-dlp");
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn with_fake_ytdlp_path<R>(bin_dir: &std::path::Path, f: impl FnOnce() -> R) -> R {
+        static PATH_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = PATH_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let old_path = std::env::var_os("PATH");
+        let old_force = std::env::var_os("YTUFF_FORCE_YTDLP");
+        let mut new_path = bin_dir.display().to_string();
+        if let Some(old) = old_path.as_ref() {
+            new_path.push(':');
+            new_path.push_str(&old.to_string_lossy());
+        }
+        std::env::set_var("PATH", &new_path);
+        std::env::set_var("YTUFF_FORCE_YTDLP", "1");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        match old_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+        match old_force {
+            Some(value) => std::env::set_var("YTUFF_FORCE_YTDLP", value),
+            None => std::env::remove_var("YTUFF_FORCE_YTDLP"),
+        }
+        match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    #[cfg(unix)]
+    fn test_track(id: &str) -> Track {
+        Track::new_sc(
+            id.to_string(),
+            "Test".to_string(),
+            Some("Artist".to_string()),
+            None,
+            Some(120),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_stream_stays_responsive_while_slow_ytdlp_runs() {
+        let dir = std::env::temp_dir().join(format!("ytuff-ytdlp-slow-{}", now()));
+        fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("count");
+        install_fake_ytdlp(&dir, 2, &counter);
+
+        with_fake_ytdlp_path(&dir, || {
+            let client = Arc::new(YouTubeClient::new(Ql::Low));
+            let cached_track = test_track("yt:cachedtrack");
+            client.insert_stream_cache_for_test(
+                &cached_track.id,
+                CachedStream {
+                    url: "https://example.com/cached?expire=9999999999&dur=90".to_string(),
+                    expires_at: now() + 3600,
+                    duration_secs: Some(90),
+                    headers: vec![("User-Agent".to_string(), "test".to_string())],
+                },
+            );
+
+            let slow_client = Arc::clone(&client);
+            let slow = std::thread::spawn(move || {
+                let _ = slow_client.stream(&test_track("yt:slowtrack"));
+            });
+
+            std::thread::sleep(Duration::from_millis(200));
+            let started = std::time::Instant::now();
+            let stream = client
+                .stream(&cached_track)
+                .expect("cached stream should resolve without waiting on yt-dlp");
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "cached stream took {:?}",
+                started.elapsed()
+            );
+            assert!(stream.url.contains("cached"));
+
+            let _ = slow.join();
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_stream_calls_dedupe_ytdlp_resolution() {
+        let dir = std::env::temp_dir().join(format!("ytuff-ytdlp-dedupe-{}", now()));
+        fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("count");
+        install_fake_ytdlp(&dir, 1, &counter);
+
+        with_fake_ytdlp_path(&dir, || {
+            let client = Arc::new(YouTubeClient::new(Ql::Low));
+            let track = test_track("yt:dedupe");
+            let left = {
+                let client = Arc::clone(&client);
+                let track = track.clone();
+                std::thread::spawn(move || client.stream(&track))
+            };
+            let right = {
+                let client = Arc::clone(&client);
+                let track = track.clone();
+                std::thread::spawn(move || client.stream(&track))
+            };
+
+            let left = left.join().expect("left thread").expect("left stream");
+            let right = right.join().expect("right thread").expect("right stream");
+            assert_eq!(left.url, right.url);
+
+            let count: u64 = fs::read_to_string(&counter)
+                .expect("counter")
+                .trim()
+                .parse()
+                .expect("count parse");
+            assert_eq!(count, 1, "expected a single yt-dlp invocation, got {count}");
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_inflight_resolve_notifies_waiter_and_allows_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("ytuff-ytdlp-fail-{}", now()));
+        fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("count");
+        let script = dir.join("yt-dlp");
+        // First invocation fails after a brief delay; second invocation succeeds.
+        let body = format!(
+            "#!/bin/sh\ncounter=\"{counter}\"\nif [ -f \"$counter\" ]; then\n  count=$(cat \"$counter\")\nelse\n  count=0\nfi\nnext=$((count + 1))\necho $next > \"$counter\"\nif [ \"$next\" -eq 1 ]; then\n  sleep 1\n  echo \"simulated failure\" >&2\n  exit 1\nfi\necho \"https://example.com/recovered?expire=9999999999&dur=120\"\necho '{{\"User-Agent\":\"test\",\"Referer\":\"https://www.youtube.com/\"}}'\n",
+            counter = counter.display(),
+        );
+        fs::write(&script, body).expect("write fake yt-dlp");
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        with_fake_ytdlp_path(&dir, || {
+            let client = Arc::new(YouTubeClient::new(Ql::Low));
+            let track = test_track("yt:failretry");
+            let left = {
+                let client = Arc::clone(&client);
+                let track = track.clone();
+                std::thread::spawn(move || client.stream(&track))
+            };
+            std::thread::sleep(Duration::from_millis(100));
+            let right = {
+                let client = Arc::clone(&client);
+                let track = track.clone();
+                std::thread::spawn(move || client.stream(&track))
+            };
+
+            let left_err = left.join().expect("left thread").unwrap_err();
+            let right_err = right.join().expect("right thread").unwrap_err();
+            assert!(format!("{left_err:#}").contains("simulated failure"));
+            assert!(format!("{right_err:#}").contains("simulated failure"));
+
+            let retried = client
+                .stream(&track)
+                .expect("subsequent call should retry and succeed");
+            assert!(retried.url.contains("recovered"));
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_session_during_inflight_resolve_does_not_populate_cache() {
+        let dir = std::env::temp_dir().join(format!("ytuff-ytdlp-logout-{}", now()));
+        fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("count");
+        install_fake_ytdlp(&dir, 1, &counter);
+
+        with_fake_ytdlp_path(&dir, || {
+            let client = Arc::new(YouTubeClient::new(Ql::Low));
+            let track = test_track("yt:logoutinflight");
+            let leader = {
+                let client = Arc::clone(&client);
+                let track = track.clone();
+                std::thread::spawn(move || client.stream(&track))
+            };
+
+            std::thread::sleep(Duration::from_millis(200));
+            client.clear_session();
+
+            let resolved = leader.join().expect("leader thread");
+            assert!(
+                resolved.is_ok(),
+                "expected leader resolve to finish cleanly before cache check: {resolved:?}"
+            );
+            assert!(
+                client.cached_stream(&track.id).is_none(),
+                "stale inflight resolve should not populate stream_cache after clear_session"
+            );
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_and_quality_changes_clear_stream_cache() {
+        let client = YouTubeClient::new(Ql::Low);
+        let sample = CachedStream {
+            url: "https://example.com/cached?expire=9999999999&dur=90".to_string(),
+            expires_at: now() + 3600,
+            duration_secs: Some(90),
+            headers: vec![("User-Agent".to_string(), "test".to_string())],
+        };
+
+        client.insert_stream_cache_for_test("yt:qtest", sample.clone());
+        client.set_quality(Ql::High);
+        assert!(client.cached_stream("yt:qtest").is_none());
+
+        client.insert_stream_cache_for_test("yt:stest", sample);
+        client.apply_session(Some("SAPISID=abc".to_string()), Some("0".to_string()));
+        assert!(client.cached_stream("yt:stest").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalidate_stream_during_inflight_resolve_does_not_populate_cache() {
+        let dir = std::env::temp_dir().join(format!("ytuff-ytdlp-invalidate-{}", now()));
+        fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("count");
+        install_fake_ytdlp(&dir, 1, &counter);
+
+        with_fake_ytdlp_path(&dir, || {
+            let client = Arc::new(YouTubeClient::new(Ql::Low));
+            let track = test_track("yt:invalidateinflight");
+            let leader = {
+                let client = Arc::clone(&client);
+                let track = track.clone();
+                std::thread::spawn(move || client.stream(&track))
+            };
+
+            std::thread::sleep(Duration::from_millis(200));
+            client.invalidate_stream(&track.id);
+
+            let resolved = leader.join().expect("leader thread");
+            assert!(
+                resolved.is_ok(),
+                "expected leader resolve to finish cleanly before cache check: {resolved:?}"
+            );
+            assert!(
+                client.cached_stream(&track.id).is_none(),
+                "stale inflight resolve should not populate stream_cache after invalidate_stream"
+            );
+        });
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
