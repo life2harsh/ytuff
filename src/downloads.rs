@@ -24,7 +24,7 @@ impl DownloadFormat {
 
 pub fn download_track(
     track: &Track,
-    client: &mut SoundCloudClient,
+    client: &SoundCloudClient,
     format: DownloadFormat,
     output_dir: &Path,
 ) -> Result<PathBuf> {
