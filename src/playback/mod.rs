@@ -760,7 +760,7 @@ fn symhonia_decode_from_file(
 fn sink_from_remote_track(
     handle: &OutputStreamHandle,
     track: &Track,
-    sc_client: &Arc<Mutex<SoundCloudClient>>,
+    sc_client: &Arc<SoundCloudClient>,
     fft_processor: Arc<Mutex<FftProcessor>>,
     visualizer_tx: Sender<Vec<f32>>,
     visualizer_enabled: Arc<Mutex<bool>>,
@@ -781,7 +781,7 @@ fn sink_from_remote_track(
 fn sink_from_remote_track_at(
     handle: &OutputStreamHandle,
     track: &Track,
-    sc_client: &Arc<Mutex<SoundCloudClient>>,
+    sc_client: &Arc<SoundCloudClient>,
     fft_processor: Arc<Mutex<FftProcessor>>,
     visualizer_tx: Sender<Vec<f32>>,
     visualizer_enabled: Arc<Mutex<bool>>,
@@ -789,10 +789,7 @@ fn sink_from_remote_track_at(
     start_at_secs: u64,
 ) -> anyhow::Result<(Sink, u64)> {
     let mut fallback_duration = track.dur.unwrap_or(0);
-    let cached = {
-        let mut client = sc_client.lock().unwrap();
-        client.take_cached_audio(&track.id)
-    };
+    let cached = sc_client.take_cached_audio(&track.id);
 
     if let Some(bytes) = cached {
         let (sink, duration) = if bytes.get(4..8) == Some(b"ftyp") {
@@ -834,10 +831,7 @@ fn sink_from_remote_track_at(
     }
 
     let stream_attempt = {
-        let mut client = sc_client
-            .lock()
-            .map_err(|_| anyhow::anyhow!("The YouTube client is unavailable"))?;
-        let stream = client.stream(track)?;
+        let stream = sc_client.stream(track)?;
         fallback_duration = stream.duration_secs.unwrap_or(fallback_duration);
         (stream.url, stream.headers)
     };
@@ -872,38 +866,14 @@ fn sink_from_remote_track_at(
     }
 
     let bytes = {
-        let stream = {
-            let mut client = sc_client
-                .lock()
-                .map_err(|_| anyhow::anyhow!("The YouTube client is unavailable"))?;
-            client.stream(track)?
-        };
+        let stream = sc_client.stream(track)?;
 
-        let client = sc_client
-            .lock()
-            .map_err(|_| anyhow::anyhow!("The YouTube client is unavailable"))?
-            .clone();
-
-        match client.download_stream(&stream.url, &stream.headers) {
+        match sc_client.download_stream(&stream.url, &stream.headers) {
             Ok(bytes) => bytes,
             Err(_) => {
-                {
-                    let mut shared = sc_client
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("The YouTube client is unavailable"))?;
-                    shared.invalidate_stream(&track.id);
-                }
-                let retry = {
-                    let mut shared = sc_client
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("The YouTube client is unavailable"))?;
-                    shared.stream(track)?
-                };
-                let retry_client = sc_client
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("The YouTube client is unavailable"))?
-                    .clone();
-                retry_client.download_stream(&retry.url, &retry.headers)?
+                sc_client.invalidate_stream(&track.id);
+                let retry = sc_client.stream(track)?;
+                sc_client.download_stream(&retry.url, &retry.headers)?
             }
         }
     };
@@ -949,7 +919,7 @@ fn sink_from_remote_track_at(
     ))
 }
 
-fn prefetch_next_remote_track(core: &Core, sc_client: &Arc<Mutex<SoundCloudClient>>) {
+fn prefetch_next_remote_track(core: &Core, sc_client: &Arc<SoundCloudClient>) {
     let Some(next_id) = core.q_ids().into_iter().next() else {
         return;
     };
@@ -964,10 +934,8 @@ fn prefetch_next_remote_track(core: &Core, sc_client: &Arc<Mutex<SoundCloudClien
     thread::spawn(move || prefetch_remote_track_bytes(&sc_client, track));
 }
 
-fn prefetch_remote_track_bytes(sc_client: &Arc<Mutex<SoundCloudClient>>, track: Track) {
-    if let Ok(mut client) = sc_client.lock() {
-        let _ = client.stream(&track);
-    }
+fn prefetch_remote_track_bytes(sc_client: &Arc<SoundCloudClient>, track: Track) {
+    let _ = sc_client.stream(&track);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -976,7 +944,7 @@ fn seek_current_sink(
     stream_handle: Option<&OutputStreamHandle>,
     current_track_id: &Option<String>,
     core: &Core,
-    sc_client: &Arc<Mutex<SoundCloudClient>>,
+    sc_client: &Arc<SoundCloudClient>,
     fft_processor: Arc<Mutex<FftProcessor>>,
     visualizer_tx: Sender<Vec<f32>>,
     visualizer_enabled: Arc<Mutex<bool>>,
@@ -1460,7 +1428,7 @@ fn sink_from_m4a_bytes(
 fn prepare_track_sink(
     handle: &OutputStreamHandle,
     track: &Track,
-    sc_client: &Arc<Mutex<SoundCloudClient>>,
+    sc_client: &Arc<SoundCloudClient>,
     fft_processor: Arc<Mutex<FftProcessor>>,
     visualizer_tx: Sender<Vec<f32>>,
     visualizer_enabled: Arc<Mutex<bool>>,
@@ -1482,7 +1450,7 @@ fn prepare_track_sink(
 fn prepare_track_sink_at(
     handle: &OutputStreamHandle,
     track: &Track,
-    sc_client: &Arc<Mutex<SoundCloudClient>>,
+    sc_client: &Arc<SoundCloudClient>,
     fft_processor: Arc<Mutex<FftProcessor>>,
     visualizer_tx: Sender<Vec<f32>>,
     visualizer_enabled: Arc<Mutex<bool>>,
@@ -1620,7 +1588,7 @@ fn restore_playback_on_handle(
     current_track_id: &Option<String>,
     current_file_path: &Option<String>,
     core: &Core,
-    sc_client: &Arc<Mutex<SoundCloudClient>>,
+    sc_client: &Arc<SoundCloudClient>,
     fft_processor: Arc<Mutex<FftProcessor>>,
     visualizer_tx: Sender<Vec<f32>>,
     visualizer_enabled: Arc<Mutex<bool>>,
@@ -1683,7 +1651,7 @@ fn rebuild_output_stream(
     preferred_device_name: Option<&str>,
     allow_fallback_to_default: bool,
     core: &Core,
-    sc_client: &Arc<Mutex<SoundCloudClient>>,
+    sc_client: &Arc<SoundCloudClient>,
     current_track_id: &Option<String>,
     current_file_path: &Option<String>,
     saved_position: u64,
@@ -1745,11 +1713,7 @@ fn rebuild_output_stream(
     })
 }
 
-fn fill_autoplay_queue(
-    core: &Core,
-    sc_client: &Arc<Mutex<SoundCloudClient>>,
-    seed: &Track,
-) -> bool {
+fn fill_autoplay_queue(core: &Core, sc_client: &Arc<SoundCloudClient>, seed: &Track) -> bool {
     if !seed.is_playable_remote() {
         return false;
     }
@@ -1765,11 +1729,7 @@ fn fill_autoplay_queue(
         .chain(core.cur_id())
         .collect::<std::collections::HashSet<_>>();
 
-    let mut client = match sc_client.lock() {
-        Ok(client) => client.clone(),
-        Err(_) => return false,
-    };
-    let Ok(results) = client.watch_next(seed, AUTOPLAY_FETCH_LIMIT) else {
+    let Ok(results) = sc_client.watch_next(seed, AUTOPLAY_FETCH_LIMIT) else {
         return false;
     };
     let needed = AUTOPLAY_TARGET_QUEUE_LEN.saturating_sub(queued.len());
@@ -1798,7 +1758,7 @@ fn fill_autoplay_queue(
 
 fn maybe_seed_autoplay_queue(
     core: &Core,
-    sc_client: &Arc<Mutex<SoundCloudClient>>,
+    sc_client: &Arc<SoundCloudClient>,
     track: &Track,
     autoplay: bool,
 ) {
@@ -1875,7 +1835,7 @@ fn output_recovery_needed(
 
 pub fn start_audio_thread(
     core: Core,
-    sc_client: Arc<Mutex<SoundCloudClient>>,
+    sc_client: Arc<SoundCloudClient>,
     autoplay_initial: bool,
 ) -> PlaybackHandle {
     let (tx, rx): (Sender<PlaybackCommand>, Receiver<PlaybackCommand>) = mpsc::channel();

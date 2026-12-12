@@ -79,7 +79,7 @@ pub struct PlayerStatus {
 struct SharedState {
     paths: AppPaths,
     core: Core,
-    sc: Arc<Mutex<SoundCloudClient>>,
+    sc: Arc<SoundCloudClient>,
     pb_tx: Sender<PlaybackCommand>,
     position: Arc<Mutex<Option<(u64, u64, bool)>>>,
     repeat_mode: Arc<Mutex<RepeatMode>>,
@@ -96,7 +96,7 @@ struct SharedState {
 
 pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
     let cfg = Arc::new(Mutex::new(config));
-    let sc = Arc::new(Mutex::new(make_client(&cfg.lock().unwrap())?));
+    let sc = Arc::new(make_client(&cfg.lock().unwrap())?);
     let core = Core::new();
     core.set_sc(true);
 
@@ -474,10 +474,18 @@ fn apply_request(request: RpcRequest, state: &Arc<SharedState>) -> Result<String
         }
         RpcRequest::ReloadAuth => {
             let fresh = AppConfig::load(&state.paths)?;
-            let client = make_client(&fresh)?;
-            *state.sc.lock().unwrap() = client;
+            let quality = Ql::parse(&fresh.quality);
+            let cookie = fresh.cookie_header()?;
+            let auth_user = fresh.youtube_auth_user.clone();
+            state.sc.set_quality(quality);
+            state.sc.apply_session(cookie, auth_user);
             *state.cfg.lock().unwrap() = fresh;
-            Ok("YouTube session reloaded".to_string())
+            match state.sc.login() {
+                Ok(_) => Ok("YouTube session reloaded".to_string()),
+                Err(err) => Err(anyhow!(
+                    "YouTube session applied, but verification failed: {err}"
+                )),
+            }
         }
         RpcRequest::Shutdown => {
             state.shutdown.store(true, Ordering::Relaxed);
@@ -601,7 +609,7 @@ fn start_runtime_monitor(state: Arc<SharedState>) {
 }
 
 fn make_client(cfg: &AppConfig) -> Result<SoundCloudClient> {
-    let mut client = SoundCloudClient::new(Ql::parse(&cfg.quality));
+    let client = SoundCloudClient::new(Ql::parse(&cfg.quality));
     client.set_cookie_header(cfg.cookie_header()?);
     client.set_auth_user(cfg.youtube_auth_user.clone());
     Ok(client)
