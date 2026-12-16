@@ -31,7 +31,6 @@ const SEARCH_SONGS_FILTER: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
 const VISITOR_PREFIXES: [&str; 2] = ["Cgt", "Cgs"];
 const STREAM_DOWNLOAD_CHUNK_BYTES: u64 = 1024 * 1024 * 2;
 const YT_DLP_TIMEOUT_SECS: u64 = 30;
-const INFLIGHT_WAIT_TIMEOUT_SECS: u64 = YT_DLP_TIMEOUT_SECS + 30;
 const HOME_BROWSE_ID: &str = "FEmusic_home";
 const LIBRARY_PLAYLISTS_BROWSE_ID: &str = "FEmusic_liked_playlists";
 
@@ -822,18 +821,12 @@ impl YouTubeClient {
             }
         };
 
-        let deadline = Instant::now() + Duration::from_secs(INFLIGHT_WAIT_TIMEOUT_SECS);
-        let mut result = lock(&slot.result);
-        while result.is_none() {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Err(anyhow!("Timed out waiting for YouTube stream resolution"));
-            };
-            let (guard, _) = slot
-                .cv
-                .wait_timeout(result, remaining)
-                .unwrap_or_else(|err| err.into_inner());
-            result = guard;
-        }
+        // Each upstream attempt has its own timeout. Share the leader's outcome
+        // across retries. InflightGuard also wakes waiters if the leader unwinds.
+        let result = slot
+            .cv
+            .wait_while(lock(&slot.result), |result| result.is_none())
+            .unwrap_or_else(|err| err.into_inner());
         match result
             .as_ref()
             .expect("in-flight resolve finished without a result")
@@ -1595,7 +1588,7 @@ fn run_ytdlp_command(program: &str, args: &[String]) -> Result<std::process::Out
         .stderr(std::process::Stdio::piped());
     apply_command_proxy(&mut cmd);
     let mut child = cmd.spawn()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(YT_DLP_TIMEOUT_SECS);
+    let deadline = Instant::now() + Duration::from_secs(YT_DLP_TIMEOUT_SECS);
 
     loop {
         if let Some(status) = child.try_wait()? {
@@ -1606,7 +1599,7 @@ fn run_ytdlp_command(program: &str, args: &[String]) -> Result<std::process::Out
             });
         }
 
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return Err(anyhow!(format!(
@@ -3350,8 +3343,14 @@ printf '\000\000\000\077\000\000\000\077'
     fn failed_inflight_resolve_notifies_waiter_and_allows_retry() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("ytuff-ytdlp-fail-{}", now()));
-        fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        // A failed yt-dlp command also tries both Python launchers.
+        for launcher in ["python", "py"] {
+            let path = dir.join(launcher);
+            fs::write(&path, "#!/bin/sh\necho stub-launcher >&2\nexit 1\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let counter = dir.join("count");
         let script = dir.join("yt-dlp");
         // First invocation fails after a brief delay; second invocation succeeds.
@@ -3364,33 +3363,35 @@ printf '\000\000\000\077\000\000\000\077'
         perms.set_mode(0o755);
         fs::set_permissions(&script, perms).unwrap();
 
-        with_fake_ytdlp_path(&dir, || {
+        with_fake_ytdlp_path(dir, || {
             let client = Arc::new(YouTubeClient::new(Ql::Low));
             let track = test_track("yt:failretry");
-            let left = {
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let resolve = || {
                 let client = Arc::clone(&client);
                 let track = track.clone();
-                std::thread::spawn(move || client.stream(&track))
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    client.stream(&track)
+                })
             };
-            std::thread::sleep(Duration::from_millis(100));
-            let right = {
-                let client = Arc::clone(&client);
-                let track = track.clone();
-                std::thread::spawn(move || client.stream(&track))
-            };
+            let left = resolve();
+            let right = resolve();
 
             let left_err = left.join().expect("left thread").unwrap_err();
             let right_err = right.join().expect("right thread").unwrap_err();
-            assert!(format!("{left_err:#}").contains("simulated failure"));
-            assert!(format!("{right_err:#}").contains("simulated failure"));
+            for err in [left_err, right_err] {
+                let message = format!("{err:#}");
+                assert!(message.contains("simulated failure"));
+                assert_eq!(message.matches("stub-launcher").count(), 2, "{message}");
+            }
 
             let retried = client
                 .stream(&track)
                 .expect("subsequent call should retry and succeed");
             assert!(retried.url.contains("recovered"));
         });
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

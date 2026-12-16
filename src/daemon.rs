@@ -474,18 +474,7 @@ fn apply_request(request: RpcRequest, state: &Arc<SharedState>) -> Result<String
         }
         RpcRequest::ReloadAuth => {
             let fresh = AppConfig::load(&state.paths)?;
-            let quality = Ql::parse(&fresh.quality);
-            let cookie = fresh.cookie_header()?;
-            let auth_user = fresh.youtube_auth_user.clone();
-            state.sc.set_quality(quality);
-            state.sc.apply_session(cookie, auth_user);
-            *state.cfg.lock().unwrap() = fresh;
-            match state.sc.login() {
-                Ok(_) => Ok("YouTube session reloaded".to_string()),
-                Err(err) => Err(anyhow!(
-                    "YouTube session applied, but verification failed: {err}"
-                )),
-            }
+            reload_auth(&state.sc, &state.cfg, fresh)
         }
         RpcRequest::Shutdown => {
             state.shutdown.store(true, Ordering::Relaxed);
@@ -606,6 +595,37 @@ fn start_runtime_monitor(state: Arc<SharedState>) {
             thread::sleep(Duration::from_millis(250));
         }
     });
+}
+
+fn reload_auth(
+    client: &SoundCloudClient,
+    cfg: &Mutex<AppConfig>,
+    fresh: AppConfig,
+) -> Result<String> {
+    // Login already verifies credentials. Reload must also work offline on logout.
+    let cookie = fresh.cookie_header()?;
+    client.set_quality(Ql::parse(&fresh.quality));
+    client.apply_session(cookie, fresh.youtube_auth_user.clone());
+    *cfg.lock().unwrap() = fresh;
+    Ok("YouTube session reloaded".to_string())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn reload_auth_clears_session_without_verification() {
+    let signed_in = AppConfig {
+        youtube_cookie_header: Some("SID=test".into()),
+        youtube_auth_user: Some("1".into()),
+        ..AppConfig::default()
+    };
+    let client = make_client(&signed_in).unwrap();
+    let cfg = Mutex::new(signed_in);
+    assert!(client.authenticated());
+    reload_auth(&client, &cfg, AppConfig::default()).unwrap();
+    assert!(!client.authenticated());
+    let cfg = cfg.lock().unwrap();
+    assert!(cfg.youtube_cookie_header.is_none());
+    assert!(cfg.youtube_auth_user.is_none());
 }
 
 fn make_client(cfg: &AppConfig) -> Result<SoundCloudClient> {
