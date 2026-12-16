@@ -934,7 +934,20 @@ fn prefetch_next_remote_track(core: &Core, sc_client: &Arc<SoundCloudClient>) {
     thread::spawn(move || prefetch_remote_track_bytes(&sc_client, track));
 }
 
-fn prefetch_remote_track_bytes(sc_client: &Arc<SoundCloudClient>, track: Track) {
+#[cfg(all(test, unix))]
+pub(crate) fn first_remote_sample(client: &SoundCloudClient, track: &Track) -> anyhow::Result<f32> {
+    let stream = client.stream(track)?;
+    FfmpegPcmSource::new(
+        &stream.url,
+        &stream.headers,
+        stream.duration_secs.unwrap_or_default(),
+        0,
+    )?
+    .next()
+    .ok_or_else(|| anyhow::anyhow!("Missing first sample"))
+}
+
+pub(crate) fn prefetch_remote_track_bytes(sc_client: &Arc<SoundCloudClient>, track: Track) {
     let _ = sc_client.stream(&track);
 }
 

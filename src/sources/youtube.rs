@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
+use std::io::Write;
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -89,6 +91,8 @@ pub struct YouTubeClient {
     session: Mutex<SessionState>,
     stream_cache: Mutex<HashMap<String, CachedStream>>,
     audio_cache: Mutex<AudioCacheState>,
+    #[cfg(test)]
+    fail_native: bool,
     inflight: Mutex<HashMap<String, Arc<InFlightResolve>>>,
 }
 
@@ -394,6 +398,8 @@ impl YouTubeClient {
             }),
             stream_cache: Mutex::new(HashMap::new()),
             audio_cache: Mutex::new(AudioCacheState::default()),
+            #[cfg(test)]
+            fail_native: false,
             inflight: Mutex::new(HashMap::new()),
         }
     }
@@ -715,14 +721,7 @@ impl YouTubeClient {
             });
         }
 
-        let video_id = tr
-            .id
-            .strip_prefix("yt:")
-            .or_else(|| tr.id.strip_prefix("sc:"))
-            .unwrap_or(tr.id.as_str())
-            .to_string();
-
-        let cached = self.resolve_stream_deduped(&tr.id, &video_id)?;
+        let cached = self.resolve_stream_deduped(&tr.id)?;
         let duration_secs = cached.duration_secs.or(tr.dur);
         Ok(ScStream {
             url: cached.url,
@@ -731,14 +730,21 @@ impl YouTubeClient {
         })
     }
 
+    fn video_id(id: &str) -> &str {
+        id.strip_prefix("yt:")
+            .or_else(|| id.strip_prefix("sc:"))
+            .unwrap_or(id)
+    }
+
     fn cached_stream(&self, track_id: &str) -> Option<CachedStream> {
         let cache = lock(&self.stream_cache);
         cache
-            .get(track_id)
+            .get(Self::video_id(track_id))
             .and_then(|cached| (cached.expires_at > now() + 30).then(|| cached.clone()))
     }
 
-    fn resolve_stream_deduped(&self, track_id: &str, video_id: &str) -> Result<CachedStream> {
+    fn resolve_stream_deduped(&self, id: &str) -> Result<CachedStream> {
+        let track_id = Self::video_id(id);
         struct InflightGuard<'a> {
             client: &'a YouTubeClient,
             track_id: &'a str,
@@ -764,7 +770,7 @@ impl YouTubeClient {
 
         let slot = {
             let mut inflight = lock(&self.inflight);
-            if let Some(cached) = self.cached_stream(track_id) {
+            if let Some(cached) = self.cached_stream(id) {
                 return Ok(cached);
             }
             if let Some(existing) = inflight.get(track_id) {
@@ -785,7 +791,7 @@ impl YouTubeClient {
                     done: false,
                 };
 
-                let resolved = self.resolve_stream_uncached(video_id);
+                let resolved = self.resolve_stream_uncached(track_id);
                 {
                     let mut result = lock(&slot.result);
                     // Waiters receive a flattened error string because anyhow::Error is not Clone.
@@ -857,6 +863,7 @@ impl YouTubeClient {
     }
 
     pub fn invalidate_stream(&self, track_id: &str) {
+        let track_id = Self::video_id(track_id);
         let mut inflight = lock(&self.inflight);
         inflight.remove(track_id);
         lock(&self.stream_cache).remove(track_id);
@@ -866,6 +873,7 @@ impl YouTubeClient {
     }
 
     pub fn take_cached_audio(&self, track_id: &str) -> Option<Vec<u8>> {
+        let track_id = Self::video_id(track_id);
         let mut audio = lock(&self.audio_cache);
         audio.order.retain(|id| id != track_id);
         audio.map.remove(track_id)
@@ -873,6 +881,7 @@ impl YouTubeClient {
 
     #[cfg(test)]
     fn insert_stream_cache_for_test(&self, track_id: &str, cached: CachedStream) {
+        let track_id = Self::video_id(track_id);
         lock(&self.stream_cache).insert(track_id.to_string(), cached);
     }
 
@@ -904,6 +913,10 @@ impl YouTubeClient {
     }
 
     fn resolve_stream_with_legacy_pipeline(&self, video_id: &str) -> Result<CachedStream> {
+        #[cfg(test)]
+        if self.fail_native {
+            anyhow::bail!("Simulated native resolution failure");
+        }
         let visitor = self.ensure_visitor_data()?;
         let data_sync_id = self.stream_data_sync_id();
         let mut last_error: Option<anyhow::Error> = None;
@@ -1015,14 +1028,12 @@ impl YouTubeClient {
         let cookie_file = self.write_ytdlp_cookie_file()?;
         let format = self.ytdlp_format_selector();
         let output = self
-            .run_ytdlp(&watch_url, format, cookie_file.as_deref())
-            .context("The yt-dlp stream resolver could not obtain a playable audio URL");
-
-        if let Some(path) = cookie_file.as_ref() {
-            let _ = fs::remove_file(path);
-        }
-
-        let output = output?;
+            .run_ytdlp(
+                &watch_url,
+                format,
+                cookie_file.as_ref().map(|file| file.path()),
+            )
+            .context("The yt-dlp stream resolver could not obtain a playable audio URL")?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let url = stdout
@@ -1107,7 +1118,7 @@ impl YouTubeClient {
         ))
     }
 
-    fn write_ytdlp_cookie_file(&self) -> Result<Option<std::path::PathBuf>> {
+    fn write_ytdlp_cookie_file(&self) -> Result<Option<tempfile::NamedTempFile>> {
         let auth = self.auth_snapshot();
         let Some(cookie_header) = auth.cookie_header.as_deref() else {
             return Ok(None);
@@ -1118,7 +1129,7 @@ impl YouTubeClient {
             return Ok(None);
         }
 
-        let path = std::env::temp_dir().join(format!("ytuff-ytdlp-{}.cookies", now()));
+        let mut file = tempfile::NamedTempFile::new().context("Creating yt-dlp cookie file")?;
         let mut out = String::from("# Netscape HTTP Cookie File\n");
 
         for (name, value) in cookie_map {
@@ -1127,13 +1138,9 @@ impl YouTubeClient {
             ));
         }
 
-        fs::write(&path, out).with_context(|| {
-            format!(
-                "Could not write temporary yt-dlp cookies to {}",
-                path.display()
-            )
-        })?;
-        Ok(Some(path))
+        file.write_all(out.as_bytes())
+            .context("Writing yt-dlp cookies")?;
+        Ok(Some(file))
     }
 
     fn ytdlp_format_selector(&self) -> &'static str {
@@ -3165,7 +3172,7 @@ mod tests {
 
         let script = bin_dir.join("yt-dlp");
         let body = format!(
-            "#!/bin/sh\ncounter=\"{counter}\"\nsleep_secs=\"{sleep}\"\nif [ -f \"$counter\" ]; then\n  count=$(cat \"$counter\")\nelse\n  count=0\nfi\necho $((count + 1)) > \"$counter\"\nsleep \"$sleep_secs\"\necho \"https://example.com/audio?expire=9999999999&dur=120\"\necho '{{\"User-Agent\":\"test\",\"Referer\":\"https://www.youtube.com/\"}}'\n",
+            "#!/bin/sh\ncounter=\"{counter}\"\nsleep_secs=\"{sleep}\"\necho 1 >> \"$counter\"\nsleep \"$sleep_secs\"\necho \"https://example.com/audio?expire=9999999999&dur=120\"\necho '{{\"User-Agent\":\"test\",\"Referer\":\"https://www.youtube.com/\"}}'\n",
             counter = counter_path.display(),
             sleep = sleep_secs,
         );
@@ -3218,16 +3225,45 @@ mod tests {
         )
     }
 
+    #[test]
+    fn overlapping_cookie_files_have_independent_lifetimes() {
+        let client = YouTubeClient::new(Ql::Low);
+        client.set_cookie_header(Some("SID=test".into()));
+        let first = client.write_ytdlp_cookie_file().unwrap().unwrap();
+        let second = client.write_ytdlp_cookie_file().unwrap().unwrap();
+        let path = first.path().to_owned();
+        assert_ne!(path, second.path());
+        drop(first);
+        assert!(!path.exists());
+        assert!(fs::read_to_string(second.path())
+            .unwrap()
+            .contains("SID\ttest"));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn cached_stream_stays_responsive_while_slow_ytdlp_runs() {
-        let dir = std::env::temp_dir().join(format!("ytuff-ytdlp-slow-{}", now()));
-        fs::create_dir_all(&dir).unwrap();
+    fn cached_playback_starts_during_slow_ytdlp_prefetch() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let counter = dir.join("count");
-        install_fake_ytdlp(&dir, 2, &counter);
+        install_fake_ytdlp(dir, 20, &counter);
+        // Emit a stereo pair of little-endian f32 samples without network or audio hardware.
+        let ffmpeg = dir.join("ffmpeg");
+        fs::write(
+            &ffmpeg,
+            r"#!/bin/sh
+printf '\000\000\000\077\000\000\000\077'
+",
+        )
+        .unwrap();
+        fs::set_permissions(ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
 
-        with_fake_ytdlp_path(&dir, || {
-            let client = Arc::new(YouTubeClient::new(Ql::Low));
+        with_fake_ytdlp_path(dir, || {
+            std::env::remove_var("YTUFF_FORCE_YTDLP");
+            let mut client = YouTubeClient::new(Ql::Low);
+            client.fail_native = true;
+            let client = Arc::new(client);
             let cached_track = test_track("yt:cachedtrack");
             client.insert_stream_cache_for_test(
                 &cached_track.id,
@@ -3241,25 +3277,36 @@ mod tests {
 
             let slow_client = Arc::clone(&client);
             let slow = std::thread::spawn(move || {
-                let _ = slow_client.stream(&test_track("yt:slowtrack"));
+                crate::playback::prefetch_remote_track_bytes(
+                    &slow_client,
+                    test_track("yt:slowtrack"),
+                );
             });
 
-            std::thread::sleep(Duration::from_millis(200));
-            let started = std::time::Instant::now();
-            let stream = client
-                .stream(&cached_track)
-                .expect("cached stream should resolve without waiting on yt-dlp");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !counter.exists() {
+                assert!(
+                    !slow.is_finished() && Instant::now() < deadline,
+                    "yt-dlp never started"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let started = Instant::now();
+            let sample = crate::playback::first_remote_sample(&client, &cached_track).unwrap();
+            let elapsed = started.elapsed();
+            let overlapped = !slow.is_finished();
+            slow.join().unwrap();
             assert!(
-                started.elapsed() < Duration::from_millis(500),
-                "cached stream took {:?}",
-                started.elapsed()
+                client.cached_stream("yt:slowtrack").is_some(),
+                "prefetch failed"
             );
-            assert!(stream.url.contains("cached"));
-
-            let _ = slow.join();
+            assert!(overlapped);
+            assert_eq!(sample, 0.5);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "first sample took {elapsed:?}"
+            );
         });
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -3280,7 +3327,7 @@ mod tests {
             };
             let right = {
                 let client = Arc::clone(&client);
-                let track = track.clone();
+                let track = test_track("sc:dedupe");
                 std::thread::spawn(move || client.stream(&track))
             };
 
@@ -3288,12 +3335,11 @@ mod tests {
             let right = right.join().expect("right thread").expect("right stream");
             assert_eq!(left.url, right.url);
 
-            let count: u64 = fs::read_to_string(&counter)
-                .expect("counter")
-                .trim()
-                .parse()
-                .expect("count parse");
-            assert_eq!(count, 1, "expected a single yt-dlp invocation, got {count}");
+            let count = fs::read_to_string(&counter).unwrap().lines().count();
+            assert_eq!(count, 1, "expected a single yt-dlp invocation");
+            assert!(client.cached_stream("dedupe").is_some());
+            client.invalidate_stream("sc:dedupe");
+            assert!(client.cached_stream(&track.id).is_none());
         });
 
         let _ = fs::remove_dir_all(&dir);
