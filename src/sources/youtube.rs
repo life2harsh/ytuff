@@ -1412,8 +1412,20 @@ impl YouTubeClient {
         self.web_remix_request("next", body)
     }
 
-    fn web_remix_request(&self, endpoint: &str, mut body: Value) -> Result<Value> {
-        let visitor = self.ensure_visitor_data()?;
+    fn web_remix_request(&self, endpoint: &str, body: Value) -> Result<Value> {
+        let session = lock(&self.session).clone();
+        let visitor = self.visitor_for_session(&session)?;
+        let request = self.build_web_remix_request(endpoint, body, &session, &visitor);
+        Ok(request.send()?.error_for_status()?.json::<Value>()?)
+    }
+
+    fn build_web_remix_request(
+        &self,
+        endpoint: &str,
+        mut body: Value,
+        session: &SessionState,
+        visitor: &str,
+    ) -> reqwest::blocking::RequestBuilder {
         body["context"] = json!({
             "client": {
                 "clientName": "WEB_REMIX",
@@ -1425,11 +1437,12 @@ impl YouTubeClient {
             "user": {}
         });
 
-        Ok(self
-            .with_auth(
+        session
+            .with_auth_origin(
                 self.http
                     .post(format!("{API_BASE}/{endpoint}?prettyPrint=false")),
                 true,
+                MUSIC_ORIGIN,
             )
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
@@ -1444,9 +1457,6 @@ impl YouTubeClient {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
             )
             .json(&body)
-            .send()?
-            .error_for_status()?
-            .json::<Value>()?)
     }
 
     fn ensure_authenticated_action(&self, action: &str) -> Result<()> {
@@ -3320,6 +3330,28 @@ mod tests {
         });
         assert_eq!(client.download_stream(&stream).unwrap(), b"ab");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn autoplay_keeps_visitor_and_credentials_together_across_account_switch() {
+        let client = YouTubeClient::new(Ql::Low);
+        client.apply_session(Some("SID=first".into()), Some("1".into()));
+        lock(&client.session).visitor_data = Some("visitor-first".into());
+        let session = lock(&client.session).clone();
+        let visitor = client.visitor_for_session(&session).unwrap();
+
+        // Switch accounts between visitor lookup and request construction.
+        client.apply_session(Some("SID=second".into()), Some("2".into()));
+        let request = client
+            .build_web_remix_request("next", json!({}), &session, &visitor)
+            .build()
+            .unwrap();
+        assert_eq!(request.headers()["Cookie"], "SID=first");
+        assert_eq!(request.headers()["X-Goog-AuthUser"], "1");
+        assert_eq!(request.headers()["X-Goog-Visitor-Id"], "visitor-first");
+        let body: Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["context"]["client"]["visitorData"], "visitor-first");
     }
 
     #[cfg(unix)]
