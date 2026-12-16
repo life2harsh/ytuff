@@ -1,5 +1,10 @@
 use anyhow::{Context, Result};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde::de::{self, MapAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 #[cfg(target_os = "windows")]
 use std::path::Path;
@@ -111,6 +116,622 @@ fn preferred_app_dir(base: PathBuf) -> PathBuf {
     dir
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    SwitchMode,
+    Search,
+    PlayOrOpen,
+    AddToQueue,
+    LikeTrack,
+    ClearQueue,
+    PlayCollection,
+    QueueCollection,
+    TogglePause,
+    Resume,
+    NextTrack,
+    PrevTrack,
+    CycleRepeat,
+    ToggleShuffle,
+    #[serde(rename = "seek_backward_5")]
+    SeekBackward5,
+    #[serde(rename = "seek_forward_5")]
+    SeekForward5,
+    #[serde(rename = "seek_backward_30")]
+    SeekBackward30,
+    #[serde(rename = "seek_forward_30")]
+    SeekForward30,
+    OpenLink,
+    PreviewArt,
+    Lyrics,
+    Download,
+    YoutubeHome,
+    AccountPlaylists,
+    GoBack,
+    ToggleAutoplay,
+    YoutubeLogin,
+    YoutubeLogout,
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    AudioDevices,
+    LocalFolders,
+    Visualizer,
+    ToggleBufferingStatus,
+    MoveDown,
+    MoveUp,
+    QueueDown,
+    QueueUp,
+    MinimizeToTray,
+    Help,
+    Quit,
+}
+
+impl Action {
+    pub const ALL: &'static [Action] = &[
+        Action::SwitchMode,
+        Action::Search,
+        Action::PlayOrOpen,
+        Action::AddToQueue,
+        Action::LikeTrack,
+        Action::ClearQueue,
+        Action::PlayCollection,
+        Action::QueueCollection,
+        Action::TogglePause,
+        Action::Resume,
+        Action::NextTrack,
+        Action::PrevTrack,
+        Action::CycleRepeat,
+        Action::ToggleShuffle,
+        Action::SeekBackward5,
+        Action::SeekForward5,
+        Action::SeekBackward30,
+        Action::SeekForward30,
+        Action::OpenLink,
+        Action::PreviewArt,
+        Action::Lyrics,
+        Action::Download,
+        Action::YoutubeHome,
+        Action::AccountPlaylists,
+        Action::GoBack,
+        Action::ToggleAutoplay,
+        Action::YoutubeLogin,
+        Action::YoutubeLogout,
+        Action::VolumeUp,
+        Action::VolumeDown,
+        Action::Mute,
+        Action::AudioDevices,
+        Action::LocalFolders,
+        Action::Visualizer,
+        Action::ToggleBufferingStatus,
+        Action::MoveDown,
+        Action::MoveUp,
+        Action::QueueDown,
+        Action::QueueUp,
+        Action::MinimizeToTray,
+        Action::Help,
+        Action::Quit,
+    ];
+
+    pub const fn config_name(self) -> &'static str {
+        match self {
+            Action::SwitchMode => "switch_mode",
+            Action::Search => "search",
+            Action::PlayOrOpen => "play_or_open",
+            Action::AddToQueue => "add_to_queue",
+            Action::LikeTrack => "like_track",
+            Action::ClearQueue => "clear_queue",
+            Action::PlayCollection => "play_collection",
+            Action::QueueCollection => "queue_collection",
+            Action::TogglePause => "toggle_pause",
+            Action::Resume => "resume",
+            Action::NextTrack => "next_track",
+            Action::PrevTrack => "prev_track",
+            Action::CycleRepeat => "cycle_repeat",
+            Action::ToggleShuffle => "toggle_shuffle",
+            Action::SeekBackward5 => "seek_backward_5",
+            Action::SeekForward5 => "seek_forward_5",
+            Action::SeekBackward30 => "seek_backward_30",
+            Action::SeekForward30 => "seek_forward_30",
+            Action::OpenLink => "open_link",
+            Action::PreviewArt => "preview_art",
+            Action::Lyrics => "lyrics",
+            Action::Download => "download",
+            Action::YoutubeHome => "youtube_home",
+            Action::AccountPlaylists => "account_playlists",
+            Action::GoBack => "go_back",
+            Action::ToggleAutoplay => "toggle_autoplay",
+            Action::YoutubeLogin => "youtube_login",
+            Action::YoutubeLogout => "youtube_logout",
+            Action::VolumeUp => "volume_up",
+            Action::VolumeDown => "volume_down",
+            Action::Mute => "mute",
+            Action::AudioDevices => "audio_devices",
+            Action::LocalFolders => "local_folders",
+            Action::Visualizer => "visualizer",
+            Action::ToggleBufferingStatus => "toggle_buffering_status",
+            Action::MoveDown => "move_down",
+            Action::MoveUp => "move_up",
+            Action::QueueDown => "queue_down",
+            Action::QueueUp => "queue_up",
+            Action::MinimizeToTray => "minimize_to_tray",
+            Action::Help => "help",
+            Action::Quit => "quit",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Action::SwitchMode => "Switch local / YouTube mode",
+            Action::Search => "Search current mode",
+            Action::PlayOrOpen => "Play track / open collection",
+            Action::AddToQueue => "Add selected track to queue",
+            Action::LikeTrack => "Like current/selected track",
+            Action::ClearQueue => "Clear queue",
+            Action::PlayCollection => "Play selected playlist/album",
+            Action::QueueCollection => "Queue selected playlist/album",
+            Action::TogglePause => "Pause / resume playback",
+            Action::Resume => "Resume playback",
+            Action::NextTrack => "Next track",
+            Action::PrevTrack => "Previous track",
+            Action::CycleRepeat => "Cycle repeat off / all / one",
+            Action::ToggleShuffle => "Toggle shuffle",
+            Action::SeekBackward5 => "Seek backward 5s",
+            Action::SeekForward5 => "Seek forward 5s",
+            Action::SeekBackward30 => "Seek backward 30s",
+            Action::SeekForward30 => "Seek forward 30s",
+            Action::OpenLink => "Open selected YouTube link",
+            Action::PreviewArt => "Preview artwork with wimg",
+            Action::Lyrics => "Open lyrics",
+            Action::Download => "Download track/playlist/album",
+            Action::YoutubeHome => "Load YouTube home",
+            Action::AccountPlaylists => "Load account playlists",
+            Action::GoBack => "Go back",
+            Action::ToggleAutoplay => "Toggle autoplay",
+            Action::YoutubeLogin => "Open YouTube login window",
+            Action::YoutubeLogout => "Sign out of YouTube",
+            Action::VolumeUp => "Volume up",
+            Action::VolumeDown => "Volume down",
+            Action::Mute => "Mute / unmute",
+            Action::AudioDevices => "Audio devices",
+            Action::LocalFolders => "Local folders",
+            Action::Visualizer => "Toggle visualizer",
+            Action::ToggleBufferingStatus => "Toggle buffering indicator",
+            Action::MoveDown => "Move selection down",
+            Action::MoveUp => "Move selection up",
+            Action::QueueDown => "Move queue selection down",
+            Action::QueueUp => "Move queue selection up",
+            Action::MinimizeToTray => "Minimize to tray",
+            Action::Help => "Open / close help",
+            Action::Quit => "Quit or close overlay",
+        }
+    }
+
+    pub const fn default_keys(self) -> &'static [&'static str] {
+        match self {
+            Action::SwitchMode => &["s"],
+            Action::Search => &["/"],
+            Action::PlayOrOpen => &["Enter"],
+            Action::AddToQueue => &["a"],
+            Action::LikeTrack => &["S"],
+            Action::ClearQueue => &["c"],
+            Action::PlayCollection => &["P"],
+            Action::QueueCollection => &["Q"],
+            Action::TogglePause => &["Space"],
+            Action::Resume => &["r"],
+            Action::NextTrack => &["n"],
+            Action::PrevTrack => &["p"],
+            Action::CycleRepeat => &["R"],
+            Action::ToggleShuffle => &["z"],
+            Action::SeekBackward5 => &["Left"],
+            Action::SeekForward5 => &["Right"],
+            Action::SeekBackward30 => &["b"],
+            Action::SeekForward30 => &["f"],
+            Action::OpenLink => &["o"],
+            Action::PreviewArt => &["i"],
+            Action::Lyrics => &["y"],
+            Action::Download => &["D"],
+            Action::YoutubeHome => &["g"],
+            Action::AccountPlaylists => &["m"],
+            Action::GoBack => &["u", "Backspace"],
+            Action::ToggleAutoplay => &["A"],
+            Action::YoutubeLogin => &["l"],
+            Action::YoutubeLogout => &["L"],
+            Action::VolumeUp => &["+", "="],
+            Action::VolumeDown => &["-"],
+            Action::Mute => &["0"],
+            Action::AudioDevices => &["d"],
+            Action::LocalFolders => &["F"],
+            Action::Visualizer => &["v"],
+            Action::ToggleBufferingStatus => &["B"],
+            Action::MoveDown => &["j", "Down"],
+            Action::MoveUp => &["k", "Up"],
+            Action::QueueDown => &["J"],
+            Action::QueueUp => &["K"],
+            Action::MinimizeToTray => &["M"],
+            Action::Help => &["?", "h"],
+            Action::Quit => &["q"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyBind {
+    pub code: KeyCode,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl KeyBind {
+    pub const fn plain(code: KeyCode) -> Self {
+        Self {
+            code,
+            ctrl: false,
+            alt: false,
+        }
+    }
+
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        if raw == " " {
+            return Ok(Self::plain(KeyCode::Char(' ')));
+        }
+
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("key binding cannot be empty".to_string());
+        }
+
+        let mut rest = trimmed;
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+
+        loop {
+            let lower = rest.to_ascii_lowercase();
+            if lower.starts_with("ctrl+") && rest.len() > 5 {
+                ctrl = true;
+                rest = &rest[5..];
+            } else if lower.starts_with("control+") && rest.len() > 8 {
+                ctrl = true;
+                rest = &rest[8..];
+            } else if lower.starts_with("alt+") && rest.len() > 4 {
+                alt = true;
+                rest = &rest[4..];
+            } else if lower.starts_with("shift+") && rest.len() > 6 {
+                shift = true;
+                rest = &rest[6..];
+            } else {
+                break;
+            }
+        }
+
+        let mut chars = rest.chars();
+        let code = if let (Some(mut ch), None) = (chars.next(), chars.next()) {
+            if ch.is_control() {
+                return Err(format!("control character is not a valid key binding: '{raw}'"));
+            }
+            if shift && ch.is_ascii_alphabetic() {
+                ch = ch.to_ascii_uppercase();
+            } else if (ctrl || alt) && !shift && ch.is_ascii_alphabetic() {
+                ch = ch.to_ascii_lowercase();
+            }
+            KeyCode::Char(ch)
+        } else {
+            match rest.to_ascii_lowercase().as_str() {
+                "space" => KeyCode::Char(' '),
+                "enter" | "return" => KeyCode::Enter,
+                "esc" | "escape" => KeyCode::Esc,
+                "backspace" | "bs" => KeyCode::Backspace,
+                "tab" => {
+                    if shift {
+                        KeyCode::BackTab
+                    } else {
+                        KeyCode::Tab
+                    }
+                }
+                "backtab" => KeyCode::BackTab,
+                "up" => KeyCode::Up,
+                "down" => KeyCode::Down,
+                "left" => KeyCode::Left,
+                "right" => KeyCode::Right,
+                "home" => KeyCode::Home,
+                "end" => KeyCode::End,
+                "pageup" | "page_up" | "pgup" => KeyCode::PageUp,
+                "pagedown" | "page_down" | "pgdown" => KeyCode::PageDown,
+                "delete" | "del" => KeyCode::Delete,
+                "insert" | "ins" => KeyCode::Insert,
+                other => {
+                    if let Some(num) = other.strip_prefix('f').and_then(|s| s.parse::<u8>().ok()) {
+                        if (1..=12).contains(&num) {
+                            KeyCode::F(num)
+                        } else {
+                            return Err(format!("unknown key binding '{raw}'"));
+                        }
+                    } else {
+                        return Err(format!("unknown key binding '{raw}'"));
+                    }
+                }
+            }
+        };
+
+        Ok(Self { code, ctrl, alt })
+    }
+
+    pub fn matches(&self, key: &KeyEvent) -> bool {
+        let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let has_alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.ctrl != has_ctrl || self.alt != has_alt {
+            return false;
+        }
+        match (self.code, key.code) {
+            (KeyCode::Char(a), KeyCode::Char(b)) if self.ctrl || self.alt => {
+                a.eq_ignore_ascii_case(&b)
+            }
+            _ => self.code == key.code,
+        }
+    }
+}
+
+impl fmt::Display for KeyBind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.ctrl {
+            f.write_str("Ctrl+")?;
+        }
+        if self.alt {
+            f.write_str("Alt+")?;
+        }
+        match self.code {
+            KeyCode::Char(' ') => f.write_str("Space"),
+            KeyCode::Char(c) => write!(f, "{c}"),
+            KeyCode::Enter => f.write_str("Enter"),
+            KeyCode::Esc => f.write_str("Esc"),
+            KeyCode::Backspace => f.write_str("Backspace"),
+            KeyCode::Tab => f.write_str("Tab"),
+            KeyCode::BackTab => f.write_str("BackTab"),
+            KeyCode::Up => f.write_str("Up"),
+            KeyCode::Down => f.write_str("Down"),
+            KeyCode::Left => f.write_str("Left"),
+            KeyCode::Right => f.write_str("Right"),
+            KeyCode::Home => f.write_str("Home"),
+            KeyCode::End => f.write_str("End"),
+            KeyCode::PageUp => f.write_str("PageUp"),
+            KeyCode::PageDown => f.write_str("PageDown"),
+            KeyCode::Delete => f.write_str("Delete"),
+            KeyCode::Insert => f.write_str("Insert"),
+            KeyCode::F(n) => write!(f, "F{n}"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeyBindingSpec(Vec<KeyBind>);
+
+impl Serialize for KeyBindingSpec {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self.0.as_slice() {
+            [single] => serializer.serialize_str(&single.to_string()),
+            many => {
+                let strings = many.iter().map(ToString::to_string).collect::<Vec<_>>();
+                strings.serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyBindingSpec {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeyBindingVisitor;
+
+        impl<'de> Visitor<'de> for KeyBindingVisitor {
+            type Value = KeyBindingSpec;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a key string, an array of key strings, or null")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(KeyBindingSpec(Vec::new()))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(KeyBindingSpec(Vec::new()))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                KeyBind::parse(v)
+                    .map(|kb| KeyBindingSpec(vec![kb]))
+                    .map_err(de::Error::custom)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let mut keys = Vec::new();
+                while let Some(raw) = seq.next_element::<String>()? {
+                    let kb = KeyBind::parse(&raw).map_err(de::Error::custom)?;
+                    if !keys.contains(&kb) {
+                        keys.push(kb);
+                    }
+                }
+                Ok(KeyBindingSpec(keys))
+            }
+        }
+
+        deserializer.deserialize_any(KeyBindingVisitor)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keybindings {
+    bindings: BTreeMap<Action, Vec<KeyBind>>,
+}
+
+impl Default for Keybindings {
+    fn default() -> Self {
+        let mut bindings = BTreeMap::new();
+        for &action in Action::ALL {
+            let keys = action
+                .default_keys()
+                .iter()
+                .map(|raw| {
+                    KeyBind::parse(raw)
+                        .unwrap_or_else(|err| panic!("invalid default key for {action:?}: {err}"))
+                })
+                .collect::<Vec<_>>();
+            bindings.insert(action, keys);
+        }
+        Self { bindings }
+    }
+}
+
+impl Keybindings {
+    pub fn from_overrides(
+        overrides: BTreeMap<Action, Vec<KeyBind>>,
+    ) -> std::result::Result<Self, String> {
+        let mut keymap = Self::default();
+        for (action, keys) in overrides {
+            let mut deduped = Vec::new();
+            for key in keys {
+                if !deduped.contains(&key) {
+                    deduped.push(key);
+                }
+            }
+            keymap.bindings.insert(action, deduped);
+        }
+        keymap.validate()?;
+        Ok(keymap)
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let mut seen: HashMap<KeyBind, Action> = HashMap::new();
+        for &action in Action::ALL {
+            if let Some(keys) = self.bindings.get(&action) {
+                for key in keys {
+                    if let Some(existing) = seen.insert(*key, action) {
+                        return Err(format!(
+                            "keybinding conflict: '{}' is assigned to both '{}' and '{}'",
+                            key,
+                            existing.config_name(),
+                            action.config_name()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn keys(&self, action: Action) -> &[KeyBind] {
+        self.bindings
+            .get(&action)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn action_for_key(&self, key: &KeyEvent) -> Option<Action> {
+        for &action in Action::ALL {
+            if self.keys(action).iter().any(|kb| kb.matches(key)) {
+                return Some(action);
+            }
+        }
+        None
+    }
+
+    pub fn label(&self, action: Action) -> String {
+        let keys = self.keys(action);
+        if keys.is_empty() {
+            "unbound".to_string()
+        } else {
+            keys.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" / ")
+        }
+    }
+
+    pub fn primary_label(&self, action: Action) -> String {
+        self.keys(action)
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "-".to_string())
+    }
+}
+
+impl Serialize for Keybindings {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(Action::ALL.len()))?;
+        for &action in Action::ALL {
+            let spec = KeyBindingSpec(self.keys(action).to_vec());
+            map.serialize_entry(action.config_name(), &spec)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Keybindings {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeybindingsVisitor;
+
+        impl<'de> Visitor<'de> for KeybindingsVisitor {
+            type Value = Keybindings;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map of action names to keybindings, or null")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(Keybindings::default())
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(Keybindings::default())
+            }
+
+            fn visit_map<M>(self, mut access: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut overrides = BTreeMap::new();
+                while let Some((action, spec)) = access.next_entry::<Action, KeyBindingSpec>()? {
+                    overrides.insert(action, spec.0);
+                }
+                Keybindings::from_overrides(overrides).map_err(de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(KeybindingsVisitor)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub quality: String,
@@ -126,6 +747,8 @@ pub struct AppConfig {
     pub start_background_on_boot: bool,
     #[serde(default = "default_true")]
     pub show_buffering_status: bool,
+    #[serde(default)]
+    pub keybindings: Keybindings,
 }
 
 fn default_true() -> bool {
@@ -147,6 +770,7 @@ impl Default for AppConfig {
             youtube_auth_user: None,
             start_background_on_boot: false,
             show_buffering_status: true,
+            keybindings: Keybindings::default(),
         }
     }
 }
@@ -701,5 +1325,127 @@ mod tests {
 
         let config: AppConfig = serde_json::from_value(value).unwrap();
         assert!(config.show_buffering_status);
+    }
+
+    #[test]
+    fn existing_config_defaults_keybindings() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("keybindings");
+
+        let config: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(config.keybindings, Keybindings::default());
+    }
+
+    #[test]
+    fn every_action_has_a_default_binding() {
+        use std::collections::BTreeSet;
+
+        let defaults = Keybindings::default();
+        defaults
+            .validate()
+            .expect("default keybindings must not conflict");
+
+        let mut seen = BTreeSet::new();
+        for &action in Action::ALL {
+            assert!(
+                seen.insert(action),
+                "duplicate action in Action::ALL: {action:?}"
+            );
+            assert!(
+                !defaults.keys(action).is_empty(),
+                "action {action:?} is missing a default key binding"
+            );
+            assert!(
+                !action.description().is_empty(),
+                "action {action:?} is missing a description"
+            );
+            assert_eq!(
+                serde_json::to_value(action).unwrap(),
+                serde_json::Value::String(action.config_name().to_string()),
+                "config_name mismatch for {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remapping_next_track_to_l_updates_lookup_and_clears_n() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value["keybindings"] = serde_json::json!({
+            "next_track": "l",
+            "youtube_login": null
+        });
+
+        let config: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            config
+                .keybindings
+                .action_for_key(&KeyEvent::from(KeyCode::Char('l'))),
+            Some(Action::NextTrack)
+        );
+        assert_eq!(
+            config
+                .keybindings
+                .action_for_key(&KeyEvent::from(KeyCode::Char('n'))),
+            None
+        );
+        assert_eq!(
+            config
+                .keybindings
+                .action_for_key(&KeyEvent::from(KeyCode::Char('p'))),
+            Some(Action::PrevTrack)
+        );
+    }
+
+    #[test]
+    fn duplicate_key_across_actions_is_rejected_with_clear_error() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value["keybindings"] = serde_json::json!({
+            "next_track": "l"
+        });
+
+        let err = serde_json::from_value::<AppConfig>(value)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("conflict"), "unexpected error: {err}");
+        assert!(err.contains("next_track"), "unexpected error: {err}");
+        assert!(err.contains("youtube_login"), "unexpected error: {err}");
+
+        let mut explicit = serde_json::to_value(AppConfig::default()).unwrap();
+        explicit["keybindings"] = serde_json::json!({
+            "next_track": "x",
+            "prev_track": "x"
+        });
+        let err = serde_json::from_value::<AppConfig>(explicit)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("conflict"), "unexpected error: {err}");
+        assert!(err.contains("'x'"), "unexpected error: {err}");
+        assert!(err.contains("next_track"), "unexpected error: {err}");
+        assert!(err.contains("prev_track"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn invalid_key_string_is_rejected() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value["keybindings"] = serde_json::json!({
+            "next_track": "not_a_real_key"
+        });
+        let err = serde_json::from_value::<AppConfig>(value)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown key binding"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn keybind_parse_and_display_roundtrip() {
+        for raw in [
+            "n", "N", "?", "+", "Space", "Enter", "Esc", "Backspace", "Tab", "Left", "Right",
+            "Up", "Down", "F1", "F12", "Ctrl+n", "Alt+p",
+        ] {
+            let parsed = KeyBind::parse(raw).unwrap();
+            assert_eq!(parsed.to_string(), raw);
+        }
+        assert_eq!(KeyBind::parse(" ").unwrap().to_string(), "Space");
+        assert!(KeyBind::parse("").is_err());
     }
 }

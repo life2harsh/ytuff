@@ -1,4 +1,4 @@
-use crate::appdata::{AppConfig, AppPaths};
+use crate::appdata::{Action, AppConfig, AppPaths, Keybindings};
 use crate::auth::{youtube_login_window, AuthSession};
 use crate::core::track::{Acc, Track};
 use crate::core::Core;
@@ -7,7 +7,7 @@ use crate::downloads::{download_track, DownloadFormat};
 use crate::lyrics::{LyricsClient, LyricsDoc};
 use crate::playback::{CollectionKind, PlaybackCommand, PlaybackHandle, RepeatMode};
 use crate::sources::soundcloud::{build_auth_link, Ql, ScState, SoundCloudClient};
-use crossterm::event::{self, Event as CEvent, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -107,10 +107,12 @@ pub struct App {
     fld_st: ListState,
     devs: Vec<(String, bool)>,
     show_help: bool,
+    help_scroll: u16,
     show_dev: bool,
     show_fld: bool,
     show_lyrics: bool,
     show_viz: bool,
+    keybindings: Keybindings,
     inp: bool,
     qry: String,
     sc_sugs: Vec<String>,
@@ -148,7 +150,13 @@ pub struct App {
 }
 
 impl App {
-    fn new(core: Core, pb: PlaybackHandle, sc: ScSrv, show_buffering_status: bool) -> Self {
+    fn new(
+        core: Core,
+        pb: PlaybackHandle,
+        sc: ScSrv,
+        show_buffering_status: bool,
+        keybindings: Keybindings,
+    ) -> Self {
         let mut lib_st = ListState::default();
         lib_st.select(Some(0));
         let mut sc_st = ListState::default();
@@ -178,10 +186,12 @@ impl App {
             fld_st,
             devs: Vec::new(),
             show_help: false,
+            help_scroll: 0,
             show_dev: false,
             show_fld: false,
             show_lyrics: false,
             show_viz: false,
+            keybindings,
             inp: false,
             qry: String::new(),
             sc_sugs: Vec::new(),
@@ -857,6 +867,202 @@ impl App {
             browse_hint_from_track(track),
         ));
     }
+
+    fn dispatch_normal_action(
+        &mut self,
+        action: Action,
+        cfg: &Arc<Mutex<AppConfig>>,
+        paths: &AppPaths,
+    ) -> NormalActionOutcome {
+        match action {
+            Action::Quit => return NormalActionOutcome::Quit,
+            Action::MinimizeToTray => return NormalActionOutcome::MinimizeToTray,
+            Action::PreviewArt => return NormalActionOutcome::PreviewArt,
+            Action::SwitchMode => self.toggle_mode(),
+            Action::Help => {
+                self.show_help = true;
+                self.help_scroll = 0;
+                self.img.mark();
+            }
+            Action::AudioDevices => {
+                self.show_dev = true;
+                let _ = self.pb.tx.send(PlaybackCommand::ListDevices);
+                self.img.mark();
+            }
+            Action::LocalFolders => {
+                if self.md == Mode::Local {
+                    self.show_fld = true;
+                    self.img.mark();
+                }
+            }
+            Action::Search => {
+                if self.md == Mode::Local && !self.core.scan_paths.lock().unwrap().is_empty() {
+                    self.show_fld = true;
+                    self.img.mark();
+                } else {
+                    self.inp = true;
+                    self.qry.clear();
+                    self.clear_suggestions();
+                    self.img.mark();
+                }
+            }
+            Action::YoutubeLogin => {
+                if self.md == Mode::Sc {
+                    self.note("opening the YouTube login window");
+                    self.sc_busy = true;
+                    let _ = self.sc.tx.send(ScReq::Login);
+                }
+            }
+            Action::YoutubeLogout => {
+                if self.md == Mode::Sc && self.sc_info.user {
+                    self.note("signing out of YouTube");
+                    self.sc_busy = true;
+                    let _ = self.sc.tx.send(ScReq::Logout);
+                }
+            }
+            Action::YoutubeHome => {
+                if self.md == Mode::Sc {
+                    self.load_home(false);
+                }
+            }
+            Action::AccountPlaylists => {
+                if self.md == Mode::Sc {
+                    self.load_library(false);
+                }
+            }
+            Action::GoBack => {
+                if self.md == Mode::Sc {
+                    self.pop_sc_view();
+                }
+            }
+            Action::OpenLink => {
+                if let Some(tr) = self.selected_sc_track() {
+                    if let Some(link) = tr.link {
+                        let _ = webbrowser::open(&build_auth_link(&link));
+                        self.note("opened in browser");
+                    }
+                } else if self.md == Mode::Sc {
+                    self.note("select a YouTube item first");
+                }
+            }
+            Action::Lyrics => {
+                self.show_lyrics = !self.show_lyrics;
+                self.img.mark();
+            }
+            Action::Download => self.download_selected(),
+            Action::TogglePause => {
+                let _ = self.pb.tx.send(PlaybackCommand::TogglePause);
+            }
+            Action::Resume => {
+                let _ = self.pb.tx.send(PlaybackCommand::Resume);
+            }
+            Action::NextTrack => {
+                let _ = self.pb.tx.send(PlaybackCommand::Next);
+            }
+            Action::PrevTrack => {
+                let _ = self.pb.tx.send(PlaybackCommand::Prev);
+            }
+            Action::Visualizer => {
+                self.show_viz = !self.show_viz;
+                let _ = self.pb.tx.send(PlaybackCommand::ToggleVisualizer);
+            }
+            Action::ToggleBufferingStatus => {
+                self.show_buffering_status = !self.show_buffering_status;
+                let saved = {
+                    let mut current = cfg.lock().unwrap();
+                    current.show_buffering_status = self.show_buffering_status;
+                    current.save(paths).map_err(|err| err.to_string())
+                };
+                match saved {
+                    Ok(()) => self.note(format!(
+                        "buffering status {}",
+                        if self.show_buffering_status {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    )),
+                    Err(err) => self.note(err),
+                }
+            }
+            Action::ToggleAutoplay => {
+                let _ = self.pb.tx.send(PlaybackCommand::ToggleAutoplay);
+            }
+            Action::CycleRepeat => {
+                let _ = self.pb.tx.send(PlaybackCommand::ToggleRepeat);
+            }
+            Action::ToggleShuffle => {
+                let _ = self.pb.tx.send(PlaybackCommand::ToggleShuffle);
+            }
+            Action::AddToQueue => self.add_q(),
+            Action::LikeTrack => self.like_selected_track(),
+            Action::ClearQueue => self.clear_queue(),
+            Action::PlayCollection => self.play_collection_action(),
+            Action::QueueCollection => self.queue_collection_action(),
+            Action::PlayOrOpen => self.activate_sel(),
+            Action::MoveDown => self.next_item(),
+            Action::MoveUp => self.prev_item(),
+            Action::QueueDown => self.next_q(),
+            Action::QueueUp => self.prev_q(),
+            Action::VolumeUp => {
+                let _ = self.pb.tx.send(PlaybackCommand::VolumeUp);
+                self.note("volume up");
+            }
+            Action::VolumeDown => {
+                let _ = self.pb.tx.send(PlaybackCommand::VolumeDown);
+                self.note("volume down");
+            }
+            Action::Mute => {
+                let _ = self.pb.tx.send(PlaybackCommand::ToggleMute);
+                if self.mute {
+                    self.mute = false;
+                    self.vol = self.old_vol;
+                    self.note("unmuted");
+                } else {
+                    self.old_vol = self.vol;
+                    self.mute = true;
+                    self.note("muted");
+                }
+            }
+            Action::SeekForward5 => {
+                let _ = self.pb.tx.send(PlaybackCommand::SkipForward(5));
+                self.note("+5s");
+            }
+            Action::SeekBackward5 => {
+                let _ = self.pb.tx.send(PlaybackCommand::SkipBackward(5));
+                self.note("-5s");
+            }
+            Action::SeekForward30 => {
+                let _ = self.pb.tx.send(PlaybackCommand::SkipForward(30));
+                self.note("+30s");
+            }
+            Action::SeekBackward30 => {
+                let _ = self.pb.tx.send(PlaybackCommand::SkipBackward(30));
+                self.note("-30s");
+            }
+        }
+        NormalActionOutcome::Handled
+    }
+
+    fn dispatch_normal_key(
+        &mut self,
+        key: &KeyEvent,
+        cfg: &Arc<Mutex<AppConfig>>,
+        paths: &AppPaths,
+    ) -> NormalActionOutcome {
+        let Some(action) = self.keybindings.action_for_key(key) else {
+            return NormalActionOutcome::Handled;
+        };
+        self.dispatch_normal_action(action, cfg, paths)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NormalActionOutcome {
+    Handled,
+    Quit,
+    MinimizeToTray,
+    PreviewArt,
 }
 
 fn browse_hint_from_track(track: &Track) -> BrowseHint {
@@ -917,8 +1123,11 @@ pub fn run_ui(
     });
 
     let sc = start_sc(sc_cli, playback_sc_cli, paths.clone(), cfg.clone());
-    let show_buffering_status = cfg.lock().unwrap().show_buffering_status;
-    let mut app = App::new(core, pb, sc, show_buffering_status);
+    let (show_buffering_status, keybindings) = {
+        let current = cfg.lock().unwrap();
+        (current.show_buffering_status, current.keybindings.clone())
+    };
+    let mut app = App::new(core, pb, sc, show_buffering_status, keybindings);
     let _ = app.sc.tx.send(ScReq::Init);
     let _ = app.pb.tx.send(PlaybackCommand::ListDevices);
     let mut overlay_was_active = false;
@@ -1055,7 +1264,13 @@ pub fn run_ui(
         if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
             match ev {
                 CEvent::Key(key) if key.kind == KeyEventKind::Press => {
-                    if !app.inp && key.code == KeyCode::Char('M') {
+                    let action = if app.inp {
+                        None
+                    } else {
+                        app.keybindings.action_for_key(&key)
+                    };
+
+                    if !app.inp && action == Some(Action::MinimizeToTray) {
                         match crate::tray::spawn_tray_process() {
                             Ok(()) => break 'ui true,
                             Err(err) => app.note(format!("tray error: {err}")),
@@ -1063,100 +1278,99 @@ pub fn run_ui(
                     }
 
                     if app.show_help {
-                        match key.code {
-                            KeyCode::Esc
-                            | KeyCode::Char('q')
-                            | KeyCode::Char('?')
-                            | KeyCode::Char('h') => {
-                                app.show_help = false;
-                                app.img.mark();
-                            }
-                            _ => {}
+                        if key.code == KeyCode::Esc
+                            || matches!(action, Some(Action::Quit | Action::Help))
+                        {
+                            app.show_help = false;
+                            app.help_scroll = 0;
+                            app.img.mark();
+                        } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
+                            app.help_scroll = app.help_scroll.saturating_add(1);
+                        } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
+                            app.help_scroll = app.help_scroll.saturating_sub(1);
+                        } else if key.code == KeyCode::PageDown {
+                            app.help_scroll = app.help_scroll.saturating_add(6);
+                        } else if key.code == KeyCode::PageUp {
+                            app.help_scroll = app.help_scroll.saturating_sub(6);
                         }
                         continue;
                     }
 
                     if app.show_dev {
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Char('d') => {
-                                app.show_dev = false;
-                                app.img.mark();
-                            }
-                            KeyCode::Char('q') => match shutdown_daemon_from_cfg(&cfg) {
+                        if key.code == KeyCode::Esc || action == Some(Action::AudioDevices) {
+                            app.show_dev = false;
+                            app.img.mark();
+                        } else if action == Some(Action::Quit) {
+                            match shutdown_daemon_from_cfg(&cfg) {
                                 Ok(()) => break 'ui true,
                                 Err(err) => app.note(err),
-                            },
-                            KeyCode::Char('j') | KeyCode::Down => app.next_dev(),
-                            KeyCode::Char('k') | KeyCode::Up => app.prev_dev(),
-                            KeyCode::Enter => {
-                                if let Some(i) = app.dev_st.selected() {
-                                    if let Some((name, _)) = app.devs.get(i) {
-                                        let _ = app
-                                            .pb
-                                            .tx
-                                            .send(PlaybackCommand::SwitchDevice(name.clone()));
-                                        app.note(format!("device {}", name));
-                                    }
-                                }
-                                app.show_dev = false;
-                                app.img.mark();
                             }
-                            _ => {}
+                        } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
+                            app.next_dev();
+                        } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
+                            app.prev_dev();
+                        } else if key.code == KeyCode::Enter {
+                            if let Some(i) = app.dev_st.selected() {
+                                if let Some((name, _)) = app.devs.get(i) {
+                                    let _ = app
+                                        .pb
+                                        .tx
+                                        .send(PlaybackCommand::SwitchDevice(name.clone()));
+                                    app.note(format!("device {}", name));
+                                }
+                            }
+                            app.show_dev = false;
+                            app.img.mark();
                         }
                         continue;
                     }
 
                     if app.show_fld {
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Char('F') => {
-                                app.show_fld = false;
-                                app.img.mark();
-                            }
-                            KeyCode::Char('q') => match shutdown_daemon_from_cfg(&cfg) {
+                        if key.code == KeyCode::Esc || action == Some(Action::LocalFolders) {
+                            app.show_fld = false;
+                            app.img.mark();
+                        } else if action == Some(Action::Quit) {
+                            match shutdown_daemon_from_cfg(&cfg) {
                                 Ok(()) => break 'ui true,
                                 Err(err) => app.note(err),
-                            },
-                            KeyCode::Char('j') | KeyCode::Down => app.next_fld(),
-                            KeyCode::Char('k') | KeyCode::Up => app.prev_fld(),
-                            KeyCode::Char('d') => {
-                                if let Some(i) = app.fld_st.selected() {
-                                    let _ = app.core.remove_scan_path(i);
-                                }
                             }
-                            KeyCode::Enter => {
-                                let ps = app.core.scan_paths.lock().unwrap();
-                                app.fld = if ps.is_empty() {
-                                    None
-                                } else {
-                                    app.fld_st.selected()
-                                };
-                                drop(ps);
-                                app.show_fld = false;
-                                app.inp = true;
-                                app.img.mark();
+                        } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
+                            app.next_fld();
+                        } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
+                            app.prev_fld();
+                        } else if key.code == KeyCode::Char('d') {
+                            if let Some(i) = app.fld_st.selected() {
+                                let _ = app.core.remove_scan_path(i);
                             }
-                            KeyCode::Char('a') => {
-                                app.fld = None;
-                                app.show_fld = false;
-                                app.inp = true;
-                                app.img.mark();
-                            }
-                            _ => {}
+                        } else if key.code == KeyCode::Enter {
+                            let ps = app.core.scan_paths.lock().unwrap();
+                            app.fld = if ps.is_empty() {
+                                None
+                            } else {
+                                app.fld_st.selected()
+                            };
+                            drop(ps);
+                            app.show_fld = false;
+                            app.inp = true;
+                            app.img.mark();
+                        } else if key.code == KeyCode::Char('a') {
+                            app.fld = None;
+                            app.show_fld = false;
+                            app.inp = true;
+                            app.img.mark();
                         }
                         continue;
                     }
 
                     if app.show_lyrics {
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Char('y') => {
-                                app.show_lyrics = false;
-                                app.img.mark();
-                            }
-                            KeyCode::Char('q') => match shutdown_daemon_from_cfg(&cfg) {
+                        if key.code == KeyCode::Esc || action == Some(Action::Lyrics) {
+                            app.show_lyrics = false;
+                            app.img.mark();
+                        } else if action == Some(Action::Quit) {
+                            match shutdown_daemon_from_cfg(&cfg) {
                                 Ok(()) => break 'ui true,
                                 Err(err) => app.note(err),
-                            },
-                            _ => {}
+                            }
                         }
                         continue;
                     }
@@ -1188,80 +1402,19 @@ pub fn run_ui(
                         continue;
                     }
 
-                    match key.code {
-                        KeyCode::Char('q') => match shutdown_daemon_from_cfg(&cfg) {
+                    match app.dispatch_normal_key(&key, &cfg, &paths) {
+                        NormalActionOutcome::Handled => {}
+                        NormalActionOutcome::Quit => match shutdown_daemon_from_cfg(&cfg) {
                             Ok(()) => break 'ui true,
                             Err(err) => app.note(err),
                         },
-                        KeyCode::Char('s') => app.toggle_mode(),
-                        KeyCode::Char('?') | KeyCode::Char('h') => {
-                            app.show_help = true;
-                            app.img.mark();
-                        }
-                        KeyCode::Char('d') => {
-                            app.show_dev = true;
-                            let _ = app.pb.tx.send(PlaybackCommand::ListDevices);
-                            app.img.mark();
-                        }
-                        KeyCode::Char('F') => {
-                            if app.md == Mode::Local {
-                                app.show_fld = true;
-                                app.img.mark();
+                        NormalActionOutcome::MinimizeToTray => {
+                            match crate::tray::spawn_tray_process() {
+                                Ok(()) => break 'ui true,
+                                Err(err) => app.note(format!("tray error: {err}")),
                             }
                         }
-                        KeyCode::Char('/') => {
-                            if app.md == Mode::Local
-                                && !app.core.scan_paths.lock().unwrap().is_empty()
-                            {
-                                app.show_fld = true;
-                                app.img.mark();
-                            } else {
-                                app.inp = true;
-                                app.qry.clear();
-                                app.clear_suggestions();
-                                app.img.mark();
-                            }
-                        }
-                        KeyCode::Char('l') => {
-                            if app.md == Mode::Sc {
-                                app.note("opening the YouTube login window");
-                                app.sc_busy = true;
-                                let _ = app.sc.tx.send(ScReq::Login);
-                            }
-                        }
-                        KeyCode::Char('L') => {
-                            if app.md == Mode::Sc && app.sc_info.user {
-                                app.note("signing out of YouTube");
-                                app.sc_busy = true;
-                                let _ = app.sc.tx.send(ScReq::Logout);
-                            }
-                        }
-                        KeyCode::Char('g') => {
-                            if app.md == Mode::Sc {
-                                app.load_home(false);
-                            }
-                        }
-                        KeyCode::Char('m') => {
-                            if app.md == Mode::Sc {
-                                app.load_library(false);
-                            }
-                        }
-                        KeyCode::Char('u') | KeyCode::Backspace => {
-                            if app.md == Mode::Sc {
-                                app.pop_sc_view();
-                            }
-                        }
-                        KeyCode::Char('o') => {
-                            if let Some(tr) = app.selected_sc_track() {
-                                if let Some(link) = tr.link {
-                                    let _ = webbrowser::open(&build_auth_link(&link));
-                                    app.note("opened in browser");
-                                }
-                            } else if app.md == Mode::Sc {
-                                app.note("select a YouTube item first");
-                            }
-                        }
-                        KeyCode::Char('i') => {
+                        NormalActionOutcome::PreviewArt => {
                             input_paused.store(true, Ordering::Relaxed);
                             thread::sleep(Duration::from_millis(70));
                             let res = app.preview_art();
@@ -1274,102 +1427,6 @@ pub fn run_ui(
                             }
                             app.img.mark();
                         }
-                        KeyCode::Char('y') => {
-                            app.show_lyrics = !app.show_lyrics;
-                            app.img.mark();
-                        }
-                        KeyCode::Char('D') => app.download_selected(),
-                        KeyCode::Char(' ') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::TogglePause);
-                        }
-                        KeyCode::Char('r') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::Resume);
-                        }
-                        KeyCode::Char('n') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::Next);
-                        }
-                        KeyCode::Char('p') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::Prev);
-                        }
-                        KeyCode::Char('v') => {
-                            app.show_viz = !app.show_viz;
-                            let _ = app.pb.tx.send(PlaybackCommand::ToggleVisualizer);
-                        }
-                        KeyCode::Char('B') => {
-                            app.show_buffering_status = !app.show_buffering_status;
-                            let saved = {
-                                let mut current = cfg.lock().unwrap();
-                                current.show_buffering_status = app.show_buffering_status;
-                                current.save(&paths).map_err(|err| err.to_string())
-                            };
-                            match saved {
-                                Ok(()) => app.note(format!(
-                                    "buffering status {}",
-                                    if app.show_buffering_status {
-                                        "on"
-                                    } else {
-                                        "off"
-                                    }
-                                )),
-                                Err(err) => app.note(err),
-                            }
-                        }
-                        KeyCode::Char('A') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::ToggleAutoplay);
-                        }
-                        KeyCode::Char('R') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::ToggleRepeat);
-                        }
-                        KeyCode::Char('z') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::ToggleShuffle);
-                        }
-                        KeyCode::Char('a') => app.add_q(),
-                        KeyCode::Char('S') => app.like_selected_track(),
-                        KeyCode::Char('c') => app.clear_queue(),
-                        KeyCode::Char('P') => app.play_collection_action(),
-                        KeyCode::Char('Q') => app.queue_collection_action(),
-                        KeyCode::Enter => app.activate_sel(),
-                        KeyCode::Char('j') | KeyCode::Down => app.next_item(),
-                        KeyCode::Char('k') | KeyCode::Up => app.prev_item(),
-                        KeyCode::Char('J') => app.next_q(),
-                        KeyCode::Char('K') => app.prev_q(),
-                        KeyCode::Char('+') | KeyCode::Char('=') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::VolumeUp);
-                            app.note("volume up");
-                        }
-                        KeyCode::Char('-') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::VolumeDown);
-                            app.note("volume down");
-                        }
-                        KeyCode::Char('0') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::ToggleMute);
-                            if app.mute {
-                                app.mute = false;
-                                app.vol = app.old_vol;
-                                app.note("unmuted");
-                            } else {
-                                app.old_vol = app.vol;
-                                app.mute = true;
-                                app.note("muted");
-                            }
-                        }
-                        KeyCode::Right => {
-                            let _ = app.pb.tx.send(PlaybackCommand::SkipForward(5));
-                            app.note("+5s");
-                        }
-                        KeyCode::Left => {
-                            let _ = app.pb.tx.send(PlaybackCommand::SkipBackward(5));
-                            app.note("-5s");
-                        }
-                        KeyCode::Char('f') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::SkipForward(30));
-                            app.note("+30s");
-                        }
-                        KeyCode::Char('b') => {
-                            let _ = app.pb.tx.send(PlaybackCommand::SkipBackward(30));
-                            app.note("-30s");
-                        }
-                        _ => {}
                     }
                 }
                 _ => {}
@@ -1796,7 +1853,7 @@ fn draw_ui(f: &mut Frame, app: &mut App) {
         draw_overlay_backdrop(f, size);
     }
     if app.show_help {
-        draw_help(f, size);
+        draw_help(f, app, size);
     }
     if app.show_dev {
         draw_dev(f, app, size);
@@ -1889,7 +1946,7 @@ fn draw_head(f: &mut Frame, app: &App, area: Rect) {
         ),
         Span::raw("   "),
         Span::styled(
-            " ? HELP ",
+            format!(" {} HELP ", app.keybindings.primary_label(Action::Help)),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Rgb(238, 204, 100))
@@ -2402,42 +2459,55 @@ fn draw_viz(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_foot(f: &mut Frame, app: &App, area: Rect) {
     let msg = app.msg.as_ref().map(|(v, _)| v.as_str()).unwrap_or("");
+    let kb = &app.keybindings;
     let line = Line::from(vec![
-        hot("?"),
+        hot(&kb.primary_label(Action::Help)),
         Span::raw(" help  "),
-        hot("s"),
+        hot(&kb.primary_label(Action::SwitchMode)),
         Span::raw(" mode  "),
-        hot("/"),
+        hot(&kb.primary_label(Action::Search)),
         Span::raw(" search  "),
-        hot("Enter"),
+        hot(&kb.primary_label(Action::PlayOrOpen)),
         Span::raw(" play  "),
-        hot("a"),
+        hot(&kb.primary_label(Action::AddToQueue)),
         Span::raw(" queue  "),
-        hot("S"),
+        hot(&kb.primary_label(Action::LikeTrack)),
         Span::raw(" like  "),
-        hot("c"),
+        hot(&kb.primary_label(Action::ClearQueue)),
         Span::raw(" clear queue  "),
-        hot("P/Q"),
+        hot(&format!(
+            "{}/{}",
+            kb.primary_label(Action::PlayCollection),
+            kb.primary_label(Action::QueueCollection)
+        )),
         Span::raw(" play/queue collection  "),
-        hot("A"),
+        hot(&kb.primary_label(Action::ToggleAutoplay)),
         Span::raw(" autoplay  "),
-        hot("R/z"),
+        hot(&format!(
+            "{}/{}",
+            kb.primary_label(Action::CycleRepeat),
+            kb.primary_label(Action::ToggleShuffle)
+        )),
         Span::raw(" repeat/shuffle  "),
-        hot("g/m"),
+        hot(&format!(
+            "{}/{}",
+            kb.primary_label(Action::YoutubeHome),
+            kb.primary_label(Action::AccountPlaylists)
+        )),
         Span::raw(" home/library  "),
-        hot("l"),
+        hot(&kb.primary_label(Action::YoutubeLogin)),
         Span::raw(" login  "),
-        hot("L"),
+        hot(&kb.primary_label(Action::YoutubeLogout)),
         Span::raw(" sign out  "),
-        hot("o"),
+        hot(&kb.primary_label(Action::OpenLink)),
         Span::raw(" open  "),
-        hot("i"),
+        hot(&kb.primary_label(Action::PreviewArt)),
         Span::raw(" art preview  "),
-        hot("y"),
+        hot(&kb.primary_label(Action::Lyrics)),
         Span::raw(" lyrics  "),
-        hot("D"),
+        hot(&kb.primary_label(Action::Download)),
         Span::raw(" download  "),
-        hot("q"),
+        hot(&kb.primary_label(Action::Quit)),
         Span::raw(" quit  "),
         Span::styled(msg, Style::default().fg(Color::Green)),
     ]);
@@ -2450,45 +2520,73 @@ fn draw_foot(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(p, area);
 }
 
-fn draw_help(f: &mut Frame, area: Rect) {
-    let box_a = centered(area, 68, 80);
-    let lines = vec![
+fn build_help_lines(keybindings: &Keybindings, two_columns: bool) -> Vec<Line<'static>> {
+    let mut lines = vec![
         Line::from(Span::styled(
             "YTuff Keys",
             Style::default().fg(Color::Cyan).bold(),
         )),
         Line::from(""),
-        Line::from("s switch local / youtube"),
-        Line::from("/ search current mode"),
-        Line::from("enter play track, or open a selected youtube playlist or album"),
-        Line::from("tab accept selected live suggestion in youtube search"),
-        Line::from("a add selected track to queue"),
-        Line::from("S like the current or selected YouTube track on YouTube Music"),
-        Line::from("c clear the current queue"),
-        Line::from("P play a selected playlist/album, or restart the open collection"),
-        Line::from("Q queue a selected playlist/album, or queue the open collection"),
-        Line::from("space pause, r resume, n next, p prev"),
-        Line::from("R cycle repeat off/all/one, z toggle playlist shuffle"),
-        Line::from("left/right seek 5s, b/f seek 30s"),
-        Line::from("o open selected youtube link"),
-        Line::from("i preview selected artwork, or now playing art, with wimg"),
-        Line::from("y open lyrics for the current track"),
-        Line::from("D download selected track, or selected playlist/album as m4a"),
+    ];
+
+    let entries = Action::ALL
+        .iter()
+        .map(|&action| (keybindings.label(action), action.description()))
+        .collect::<Vec<_>>();
+
+    if two_columns {
+        let half = entries.len().div_ceil(2);
+        for i in 0..half {
+            let (left_key, left_desc) = &entries[i];
+            let mut spans = vec![
+                Span::styled(
+                    format!("{left_key:<13} "),
+                    Style::default().fg(Color::Rgb(238, 204, 100)).bold(),
+                ),
+                Span::raw(format!("{left_desc:<31}")),
+            ];
+            if let Some((right_key, right_desc)) = entries.get(i + half) {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(
+                    format!("{right_key:<13} "),
+                    Style::default().fg(Color::Rgb(238, 204, 100)).bold(),
+                ));
+                spans.push(Span::raw(*right_desc));
+            }
+            lines.push(Line::from(spans));
+        }
+    } else {
+        for (key, desc) in entries {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{key:<14} "),
+                    Style::default().fg(Color::Rgb(238, 204, 100)).bold(),
+                ),
+                Span::raw(desc),
+            ]));
+        }
+    }
+
+    let login_key = keybindings.label(Action::YoutubeLogin);
+    let logout_key = keybindings.label(Action::YoutubeLogout);
+    let quit_key = keybindings.label(Action::Quit);
+    let tray_key = keybindings.label(Action::MinimizeToTray);
+
+    lines.extend([
+        Line::from("Tab           Accept selected live suggestion in YouTube search"),
+        Line::from("Esc           Close overlay or cancel search input"),
         Line::from("right artwork = now playing"),
-        Line::from("g load youtube home, m load account playlists, u go back"),
-        Line::from("A toggle autoplay, l open YouTube login, L sign out"),
-        Line::from("+/- volume, 0 mute"),
-        Line::from("d audio devices, F local folders"),
-        Line::from("B toggle the buffering status indicator"),
-        Line::from("v visualizer, j/k move, J/K queue"),
-        Line::from("M minimize to tray (keep playback running)"),
         Line::from(""),
         Line::from(Span::styled(
             "CLI / Auth",
             Style::default().fg(Color::Yellow).bold(),
         )),
-        Line::from("l opens a dedicated YouTube Music login window on Windows or Linux"),
-        Line::from("L clears the current in-app YouTube session"),
+        Line::from(format!(
+            "{login_key} opens a dedicated YouTube Music login window on Windows or Linux"
+        )),
+        Line::from(format!(
+            "{logout_key} clears the current in-app YouTube session"
+        )),
         Line::from("personalized home and library playlists use the captured session"),
         Line::from("use: ytuff auth cookie-file <cookies.txt>"),
         Line::from("or : ytuff auth cookie-header \"SID=...; SAPISID=...\""),
@@ -2497,16 +2595,35 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::from("lyrics  : ytuff lyrics [--cached] [--json]"),
         Line::from("download: ytuff download <url> --format m4a|mp3"),
         Line::from("control : ytuff status | play | pause | next"),
-        Line::from("q or esc closes overlays, q quits app, M minimizes to tray"),
-    ];
+        Line::from(format!(
+            "{quit_key} or Esc closes overlays, {quit_key} quits app, {tray_key} minimizes to tray"
+        )),
+    ]);
+
+    lines
+}
+
+fn draw_help(f: &mut Frame, app: &App, area: Rect) {
+    let box_a = centered(area, 82, 86);
+    let two_columns = box_a.width >= 96;
+    let lines = build_help_lines(&app.keybindings, two_columns);
+    let inner_h = box_a.height.saturating_sub(2) as usize;
+    let max_scroll = lines.len().saturating_sub(inner_h) as u16;
+    let scroll = app.help_scroll.min(max_scroll);
+    let title = if max_scroll > 0 {
+        " Help (Up/Down scroll) "
+    } else {
+        " Help "
+    };
     let p = Paragraph::new(Text::from(lines))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Help ")
+                .title(title)
                 .style(Style::default().bg(Color::Rgb(24, 31, 39)))
                 .border_style(Style::default().fg(Color::Rgb(117, 214, 255))),
         )
+        .scroll((scroll, 0))
         .wrap(Wrap { trim: true });
     f.render_widget(Clear, box_a);
     f.render_widget(p, box_a);
@@ -2888,8 +3005,46 @@ fn centered(r: Rect, px: u16, py: u16) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use super::{buffering_elapsed_label, buffering_spinner, is_playback_error, trim};
+    use super::{
+        buffering_elapsed_label, buffering_spinner, build_help_lines, is_playback_error, trim,
+        App, NormalActionOutcome, ScSrv,
+    };
+    use crate::appdata::{Action, AppConfig, AppPaths, KeyBind, Keybindings};
+    use crate::core::Core;
+    use crate::playback::{PlaybackCommand, PlaybackHandle};
+    use crossterm::event::{KeyCode, KeyEvent};
+    use std::collections::BTreeMap;
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
+
+    fn test_app(keybindings: Keybindings) -> (App, mpsc::Receiver<PlaybackCommand>) {
+        let (pb_tx, pb_rx) = mpsc::channel();
+        let (_dev_tx, devices_rx) = mpsc::channel();
+        let (_auto_tx, autoplay_rx) = mpsc::channel();
+        let (_rep_tx, repeat_rx) = mpsc::channel();
+        let (_shuf_tx, shuffle_rx) = mpsc::channel();
+        let (_vol_tx, volume_rx) = mpsc::channel();
+        let (_viz_tx, visualizer_rx) = mpsc::channel();
+        let (_msg_tx, msg_rx) = mpsc::channel();
+        let pb = PlaybackHandle {
+            tx: pb_tx,
+            position_rx: Arc::new(Mutex::new(None)),
+            devices_rx,
+            autoplay_rx,
+            repeat_rx,
+            shuffle_rx,
+            volume_rx,
+            visualizer_rx,
+            msg_rx,
+        };
+        let (sc_tx, _sc_rx) = mpsc::channel();
+        let (_sc_evt_tx, sc_evt_rx) = mpsc::channel();
+        let sc = ScSrv {
+            tx: sc_tx,
+            rx: sc_evt_rx,
+        };
+        (App::new(Core::new(), pb, sc, true, keybindings), pb_rx)
+    }
 
     #[test]
     fn trim_handles_unicode_boundaries() {
@@ -2916,5 +3071,73 @@ mod tests {
         ));
         assert!(is_playback_error("No audio output available"));
         assert!(!is_playback_error("Playback started"));
+    }
+
+    #[test]
+    fn remapped_next_key_dispatches_next_and_ignores_old_key() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(Action::NextTrack, vec![KeyBind::parse("l").unwrap()]);
+        overrides.insert(Action::YoutubeLogin, Vec::new());
+        let keybindings = Keybindings::from_overrides(overrides).unwrap();
+
+        let (mut app, pb_rx) = test_app(keybindings.clone());
+        let cfg = Arc::new(Mutex::new(AppConfig {
+            keybindings,
+            ..AppConfig::default()
+        }));
+        let paths = AppPaths::discover();
+
+        let outcome_n = app.dispatch_normal_key(&KeyEvent::from(KeyCode::Char('n')), &cfg, &paths);
+        assert_eq!(outcome_n, NormalActionOutcome::Handled);
+        assert!(
+            pb_rx.try_recv().is_err(),
+            "old key 'n' should do nothing once remapped"
+        );
+
+        let outcome_l = app.dispatch_normal_key(&KeyEvent::from(KeyCode::Char('l')), &cfg, &paths);
+        assert_eq!(outcome_l, NormalActionOutcome::Handled);
+        assert!(matches!(pb_rx.try_recv(), Ok(PlaybackCommand::Next)));
+    }
+
+    #[test]
+    fn help_overlay_reflects_remapped_key() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(Action::NextTrack, vec![KeyBind::parse("l").unwrap()]);
+        overrides.insert(Action::YoutubeLogin, vec![KeyBind::parse("w").unwrap()]);
+        let keybindings = Keybindings::from_overrides(overrides).unwrap();
+
+        for two_columns in [false, true] {
+            let rendered = build_help_lines(&keybindings, two_columns)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|span| span.content.into_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+
+            let next_line = rendered
+                .iter()
+                .find(|line| line.contains(Action::NextTrack.description()))
+                .expect("help overlay should list NextTrack");
+            assert!(
+                next_line.contains("l ") && next_line.contains("Next track"),
+                "expected remapped key 'l' in line: {next_line:?}"
+            );
+            assert!(
+                !next_line.trim_start().starts_with("n "),
+                "old key 'n' should not appear for NextTrack: {next_line:?}"
+            );
+
+            let login_line = rendered
+                .iter()
+                .find(|line| line.contains(Action::YoutubeLogin.description()))
+                .expect("help overlay should list YoutubeLogin");
+            assert!(
+                login_line.contains("w "),
+                "expected remapped key 'w' in login line: {login_line:?}"
+            );
+        }
     }
 }

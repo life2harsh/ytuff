@@ -235,48 +235,70 @@ The packaged Windows release should not need this because `wimg.exe` is bundled 
 
 ## TUI controls
 
-Press `?` or `h` inside YTuff to open the built in help.
+Press `?` or `h` inside YTuff to open the built in help (generated from your active keybindings).
 
-| Key              | Action                                                 |
-| ---------------- | ------------------------------------------------------ |
-| `s`              | Switch local / YouTube mode                            |
-| `/`              | Search current mode                                    |
-| `Enter`          | Play track, or open selected YouTube playlist or album |
-| `Tab`            | Accept selected YouTube live suggestion                |
-| `a`              | Add selected track to queue                            |
-| `c`              | Clear queue                                            |
-| `P`              | Play selected playlist or album                        |
-| `Q`              | Queue selected playlist or album                       |
-| `Space`          | Pause                                                  |
-| `r`              | Resume                                                 |
-| `n`              | Next track                                             |
-| `p`              | Previous track                                         |
-| `R`              | Cycle repeat off / all / one                           |
-| `z`              | Toggle shuffle                                         |
-| `Left` / `Right` | Seek 5 seconds                                         |
-| `b` / `f`        | Seek 30 seconds                                        |
-| `o`              | Open selected YouTube link                             |
-| `i`              | Preview artwork with `wimg`                            |
-| `S`              | Save the current playing song to Liked playlist        |
-| `y`              | Open lyrics                                            |
-| `D`              | Download selected track, playlist, or album            |
-| `g`              | Load YouTube home                                      |
-| `m`              | Load account playlists                                 |
-| `u`              | Go back                                                |
-| `A`              | Toggle autoplay                                        |
-| `l`              | Open YouTube login window                              |
-| `L`              | Sign out                                               |
-| `+` / `-`        | Volume up / down                                       |
-| `0`              | Mute                                                   |
-| `d`              | Audio devices                                          |
-| `F`              | Local folders                                          |
-| `v`              | Visualizer                                             |
-| `B`              | Toggle the buffering status indicator                 |
-| `j` / `k`        | Move selection                                         |
-| `J` / `K`        | Move inside queue                                      |
-| `M`              | Minimize to tray                                       |
-| `q`              | Quit or close overlay                                  |
-| `Esc`            | Close overlay or cancel input                          |
+| Key                | Config key                | Action                        |
+| ------------------ | ------------------------- | ----------------------------- |
+| `s`                | `switch_mode`             | Switch local / YouTube mode   |
+| `/`                | `search`                  | Search current mode           |
+| `Enter`            | `play_or_open`            | Play track / open collection  |
+| `a`                | `add_to_queue`            | Add selected track to queue   |
+| `S`                | `like_track`              | Like current/selected track   |
+| `c`                | `clear_queue`             | Clear queue                   |
+| `P`                | `play_collection`         | Play selected playlist/album  |
+| `Q`                | `queue_collection`        | Queue selected playlist/album |
+| `Space`            | `toggle_pause`            | Pause / resume playback       |
+| `r`                | `resume`                  | Resume playback               |
+| `n`                | `next_track`              | Next track                    |
+| `p`                | `prev_track`              | Previous track                |
+| `R`                | `cycle_repeat`            | Cycle repeat off / all / one  |
+| `z`                | `toggle_shuffle`          | Toggle shuffle                |
+| `Left`             | `seek_backward_5`         | Seek backward 5s              |
+| `Right`            | `seek_forward_5`          | Seek forward 5s               |
+| `b`                | `seek_backward_30`        | Seek backward 30s             |
+| `f`                | `seek_forward_30`         | Seek forward 30s              |
+| `o`                | `open_link`               | Open selected YouTube link    |
+| `i`                | `preview_art`             | Preview artwork with `wimg`   |
+| `y`                | `lyrics`                  | Open lyrics                   |
+| `D`                | `download`                | Download track/playlist/album |
+| `g`                | `youtube_home`            | Load YouTube home             |
+| `m`                | `account_playlists`       | Load account playlists        |
+| `u` / `Backspace`  | `go_back`                 | Go back                       |
+| `A`                | `toggle_autoplay`         | Toggle autoplay               |
+| `l`                | `youtube_login`           | Open YouTube login window     |
+| `L`                | `youtube_logout`          | Sign out of YouTube           |
+| `+` / `=`          | `volume_up`               | Volume up                     |
+| `-`                | `volume_down`             | Volume down                   |
+| `0`                | `mute`                    | Mute / unmute                 |
+| `d`                | `audio_devices`           | Audio devices                 |
+| `F`                | `local_folders`           | Local folders                 |
+| `v`                | `visualizer`              | Toggle visualizer             |
+| `B`                | `toggle_buffering_status` | Toggle buffering indicator    |
+| `j` / `Down`       | `move_down`               | Move selection down           |
+| `k` / `Up`         | `move_up`                 | Move selection up             |
+| `J`                | `queue_down`              | Move queue selection down     |
+| `K`                | `queue_up`                | Move queue selection up       |
+| `M`                | `minimize_to_tray`        | Minimize to tray              |
+| `?` / `h`          | `help`                    | Open / close help             |
+| `q`                | `quit`                    | Quit or close overlay         |
+| `Tab`              | —                         | Accept YouTube live suggestion in search |
+| `Esc`              | —                         | Close overlay or cancel input |
+
+### Customizing keybindings
+
+Override any action in the `keybindings` object in `config.json` with a key string, an array of keys, or `null` to unbind an action. Any omitted action keeps its default binding, and assigning the same key to two actions is rejected when loading `config.json`.
+
+```json
+{
+  "keybindings": {
+    "next_track": "l",
+    "youtube_login": "w",
+    "help": ["?", "F1"]
+  }
+}
+```
+
+Supported key names include single characters (`"n"`, `"N"`, `"?"`), named keys (`"Space"`, `"Enter"`, `"Esc"`, `"Backspace"`, `"Tab"`, `"Left"`, `"Right"`, `"Up"`, `"Down"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"`, `"Delete"`, `"Insert"`, `"F1"`..`"F12"`), and `Ctrl+` / `Alt+` modifiers (`"Ctrl+n"`).
 
 ## Local library
 
@@ -535,6 +557,7 @@ youtube_cookie_file
 youtube_auth_user
 start_background_on_boot
 show_buffering_status
+keybindings
 ```
 
 ## Development
