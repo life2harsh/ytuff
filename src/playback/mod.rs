@@ -868,12 +868,12 @@ fn sink_from_remote_track_at(
     let bytes = {
         let stream = sc_client.stream(track)?;
 
-        match sc_client.download_stream(&stream.url, &stream.headers) {
+        match sc_client.download_stream(&stream) {
             Ok(bytes) => bytes,
             Err(_) => {
                 sc_client.invalidate_stream(&track.id);
                 let retry = sc_client.stream(track)?;
-                sc_client.download_stream(&retry.url, &retry.headers)?
+                sc_client.download_stream(&retry)?
             }
         }
     };

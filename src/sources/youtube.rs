@@ -73,6 +73,8 @@ pub struct YtStream {
     pub url: String,
     pub duration_secs: Option<u64>,
     pub headers: Vec<(String, String)>,
+    // Keep fallback cookies out of the headers passed to FFmpeg.
+    download_cookie: Option<HeaderValue>,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +128,7 @@ struct CachedStream {
     expires_at: u64,
     duration_secs: Option<u64>,
     headers: Vec<(String, String)>,
+    download_cookie: Option<HeaderValue>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -679,20 +682,16 @@ impl YouTubeClient {
             return Err(anyhow!("This YouTube track is blocked"));
         }
 
-        if let Some(cached) = self.cached_stream(&tr.id) {
-            return Ok(ScStream {
-                url: cached.url,
-                duration_secs: cached.duration_secs.or(tr.dur),
-                headers: cached.headers,
-            });
-        }
-
-        let cached = self.resolve_stream_deduped(&tr.id)?;
+        let cached = match self.cached_stream(&tr.id) {
+            Some(cached) => cached,
+            None => self.resolve_stream_deduped(&tr.id)?,
+        };
         let duration_secs = cached.duration_secs.or(tr.dur);
         Ok(ScStream {
             url: cached.url,
             duration_secs,
             headers: cached.headers,
+            download_cookie: cached.download_cookie,
         })
     }
 
@@ -859,13 +858,13 @@ impl YouTubeClient {
         lock(&self.stream_cache).insert(track_id.to_string(), cached);
     }
 
-    pub fn download_stream(&self, url: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
-        let range_err = match self.download_stream_by_range(url, headers) {
+    pub fn download_stream(&self, stream: &ScStream) -> Result<Vec<u8>> {
+        let range_err = match self.download_stream_by_range(stream) {
             Ok(bytes) => return Ok(bytes),
             Err(err) => err,
         };
 
-        self.media_request(url, headers)
+        self.media_request(stream)
             .send()
             .and_then(|rsp| rsp.error_for_status())
             .context(format!(
@@ -980,6 +979,7 @@ impl YouTubeClient {
                                 .or_else(|| stream_duration_secs(&choice.url)),
                             url: choice.url,
                             expires_at: choice.expires_at,
+                            download_cookie: None,
                             headers,
                         });
                     }
@@ -1040,7 +1040,24 @@ impl YouTubeClient {
                 )
             });
 
+        let download_cookie = if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        {
+            None
+        } else {
+            session
+                .cookie_header
+                .as_deref()
+                .map(HeaderValue::from_str)
+                .transpose()?
+                .map(|mut cookie| {
+                    cookie.set_sensitive(true);
+                    cookie
+                })
+        };
         Ok(CachedStream {
+            download_cookie,
             url: url.to_string(),
             expires_at: stream_expiration(url),
             duration_secs: stream_duration_secs(url),
@@ -1229,19 +1246,11 @@ impl YouTubeClient {
         Err(last_error.unwrap_or_else(|| anyhow!("Could not resolve YouTube track metadata")))
     }
 
-    fn media_request(
-        &self,
-        url: &str,
-        headers: &[(String, String)],
-    ) -> reqwest::blocking::RequestBuilder {
-        let builder = self.media_request_from_headers(url, headers);
-        if headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-        {
-            builder
-        } else {
-            self.with_stream_media_auth(builder)
+    fn media_request(&self, stream: &ScStream) -> reqwest::blocking::RequestBuilder {
+        let builder = self.media_request_from_headers(&stream.url, &stream.headers);
+        match &stream.download_cookie {
+            Some(cookie) => builder.header("Cookie", cookie.clone()),
+            None => builder,
         }
     }
 
@@ -1279,10 +1288,10 @@ impl YouTubeClient {
         }
     }
 
-    fn download_stream_by_range(&self, url: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
+    fn download_stream_by_range(&self, stream: &ScStream) -> Result<Vec<u8>> {
         let first_end = STREAM_DOWNLOAD_CHUNK_BYTES.saturating_sub(1);
         let first = self
-            .media_request(url, headers)
+            .media_request(stream)
             .header(RANGE, format!("bytes=0-{first_end}"))
             .send()?
             .error_for_status()?;
@@ -1318,7 +1327,7 @@ impl YouTubeClient {
             let start = out.len() as u64;
             let end = (start + STREAM_DOWNLOAD_CHUNK_BYTES - 1).min(total - 1);
             let chunk = self
-                .media_request(url, headers)
+                .media_request(stream)
                 .header(RANGE, format!("bytes={start}-{end}"))
                 .send()
                 .with_context(|| format!("Could not request stream bytes {start}-{end}"))?
@@ -1454,19 +1463,6 @@ impl YouTubeClient {
         login: bool,
     ) -> reqwest::blocking::RequestBuilder {
         self.with_auth_origin(builder, login, MUSIC_ORIGIN)
-    }
-
-    fn with_stream_media_auth(
-        &self,
-        builder: reqwest::blocking::RequestBuilder,
-    ) -> reqwest::blocking::RequestBuilder {
-        let mut builder = builder;
-
-        if let Some(cookie) = lock(&self.session).cookie_header.clone() {
-            builder = builder.header("Cookie", cookie);
-        }
-
-        builder
     }
 
     fn with_auth_origin(
@@ -3189,7 +3185,7 @@ mod tests {
             .expect("video should resolve");
         let stream = client.stream(&track).expect("stream should resolve");
         let bytes = client
-            .download_stream(&stream.url, &stream.headers)
+            .download_stream(&stream)
             .expect("stream should download");
         let (_, _, samples) = decode_m4a_bytes(bytes).expect("returned bytes should decode");
 
@@ -3262,6 +3258,68 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn download_keeps_resolved_cookie_across_ranges_and_full_retry() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let mut client = YouTubeClient::new(Ql::Low);
+        client.media_http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let client = Arc::new(client);
+        client.apply_session(Some("SID=first".into()), None);
+        let dir = tempfile::tempdir().unwrap();
+        install_fake_ytdlp(dir.path(), 0, &dir.path().join("count"));
+        let track = test_track("yt:download");
+        with_fake_ytdlp_path(dir.path(), || client.stream(&track).unwrap());
+        let mut stream = client.stream(&track).unwrap();
+        assert!(!stream
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie")));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        stream.url = format!("http://{}/audio", listener.local_addr().unwrap());
+        let server_client = Arc::clone(&client);
+        let server = std::thread::spawn(move || {
+            let responses = [
+                ("206 Partial Content", "Content-Range: bytes 0-0/2\r\n", "a"),
+                ("500 Internal Server Error", "", ""),
+                ("200 OK", "", "ab"),
+            ];
+            for (i, (status, extra, body)) in responses.into_iter().enumerate() {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let headers = BufReader::new(&socket)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert!(headers
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("cookie: SID=first")));
+                assert_eq!(
+                    headers
+                        .iter()
+                        .any(|line| line.to_ascii_lowercase().starts_with("range:")),
+                    i < 2
+                );
+                if i == 0 {
+                    server_client.apply_session(Some("SID=second".into()), None);
+                }
+                write!(socket, "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        assert_eq!(client.download_stream(&stream).unwrap(), b"ab");
+        server.join().unwrap();
     }
 
     #[cfg(unix)]
@@ -3346,6 +3404,7 @@ printf '\000\000\000\077\000\000\000\077'
                     url: "https://example.com/cached?expire=9999999999&dur=90".to_string(),
                     expires_at: now() + 3600,
                     duration_secs: Some(90),
+                    download_cookie: None,
                     headers: vec![("User-Agent".to_string(), "test".to_string())],
                 },
             );
@@ -3522,6 +3581,7 @@ printf '\000\000\000\077\000\000\000\077'
             url: "https://example.com/cached?expire=9999999999&dur=90".to_string(),
             expires_at: now() + 3600,
             duration_secs: Some(90),
+            download_cookie: None,
             headers: vec![("User-Agent".to_string(), "test".to_string())],
         };
 
