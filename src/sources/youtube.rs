@@ -121,6 +121,7 @@ struct AudioCacheState {
 }
 
 struct InFlightResolve {
+    generation: u64,
     result: Mutex<Option<Result<CachedStream, String>>>,
     cv: Condvar,
 }
@@ -776,11 +777,11 @@ impl YouTubeClient {
                 Arc::clone(existing)
             } else {
                 let slot = Arc::new(InFlightResolve {
+                    generation: self.session_generation(),
                     result: Mutex::new(None),
                     cv: Condvar::new(),
                 });
                 inflight.insert(track_id.to_string(), Arc::clone(&slot));
-                let session_gen = self.session_generation();
                 drop(inflight);
 
                 let mut guard = InflightGuard {
@@ -790,30 +791,28 @@ impl YouTubeClient {
                     done: false,
                 };
 
-                let resolved = self.resolve_stream_uncached(track_id);
+                let mut resolved = self.resolve_stream_uncached(track_id);
                 {
-                    let mut result = lock(&slot.result);
-                    // Waiters receive a flattened error string because anyhow::Error is not Clone.
-                    *result = Some(match &resolved {
+                    // Keep session changes serialized with both cache insertion and publication.
+                    let inflight = lock(&self.inflight);
+                    let session = lock(&self.session);
+                    if session.generation != slot.generation {
+                        resolved = Err(anyhow!("YouTube session changed during stream resolution"));
+                    } else if let Ok(cached) = &resolved {
+                        if inflight
+                            .get(track_id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+                        {
+                            lock(&self.stream_cache).insert(track_id.to_string(), cached.clone());
+                        }
+                    }
+
+                    *lock(&slot.result) = Some(match &resolved {
                         Ok(stream) => Ok(stream.clone()),
                         Err(err) => Err(format!("{err:#}")),
                     });
                     slot.cv.notify_all();
                     guard.done = true;
-                }
-
-                if let Ok(cached) = &resolved {
-                    // Holding `inflight` while checking `session_generation()` and inserting into
-                    // `stream_cache` follows the `inflight -> session / stream_cache` lock order
-                    // and serializes with `clear_caches()` / `invalidate_stream()`.
-                    let inflight = lock(&self.inflight);
-                    let still_current = inflight
-                        .get(track_id)
-                        .is_some_and(|existing| Arc::ptr_eq(existing, &slot))
-                        && self.session_generation() == session_gen;
-                    if still_current {
-                        lock(&self.stream_cache).insert(track_id.to_string(), cached.clone());
-                    }
                 }
 
                 drop(guard);
@@ -827,13 +826,16 @@ impl YouTubeClient {
             .cv
             .wait_while(lock(&slot.result), |result| result.is_none())
             .unwrap_or_else(|err| err.into_inner());
-        match result
+        let resolved = result
             .as_ref()
             .expect("in-flight resolve finished without a result")
-        {
-            Ok(stream) => Ok(stream.clone()),
-            Err(err) => Err(anyhow!(err.clone())),
+            .clone();
+        drop(result);
+        // A waiter can resume after logout even if the leader published before it.
+        if self.session_generation() != slot.generation {
+            return Err(anyhow!("YouTube session changed during stream resolution"));
         }
+        resolved.map_err(anyhow::Error::msg)
     }
 
     fn resolve_stream_uncached(&self, video_id: &str) -> Result<CachedStream> {
@@ -3180,18 +3182,23 @@ mod tests {
         static PATH_LOCK: Mutex<()> = Mutex::new(());
         let _guard = PATH_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let old_path = std::env::var_os("PATH");
+        let old_native = std::env::var_os("YTUFF_NATIVE_ONLY");
         let old_force = std::env::var_os("YTUFF_FORCE_YTDLP");
         let mut new_path = bin_dir.display().to_string();
         if let Some(old) = old_path.as_ref() {
             new_path.push(':');
             new_path.push_str(&old.to_string_lossy());
         }
+        std::env::remove_var("YTUFF_NATIVE_ONLY");
         std::env::set_var("PATH", &new_path);
         std::env::set_var("YTUFF_FORCE_YTDLP", "1");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         match old_path {
             Some(path) => std::env::set_var("PATH", path),
             None => std::env::remove_var("PATH"),
+        }
+        if let Some(value) = old_native {
+            std::env::set_var("YTUFF_NATIVE_ONLY", value);
         }
         match old_force {
             Some(value) => std::env::set_var("YTUFF_FORCE_YTDLP", value),
@@ -3396,36 +3403,43 @@ printf '\000\000\000\077\000\000\000\077'
 
     #[cfg(unix)]
     #[test]
-    fn clear_session_during_inflight_resolve_does_not_populate_cache() {
-        let dir = std::env::temp_dir().join(format!("ytuff-ytdlp-logout-{}", now()));
-        fs::create_dir_all(&dir).unwrap();
-        let counter = dir.join("count");
-        install_fake_ytdlp(&dir, 1, &counter);
+    fn logout_rejects_inflight_stream_for_leader_and_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("count");
+        install_fake_ytdlp(dir.path(), 1, &counter);
 
-        with_fake_ytdlp_path(&dir, || {
+        with_fake_ytdlp_path(dir.path(), || {
             let client = Arc::new(YouTubeClient::new(Ql::Low));
+            client.apply_session(Some("SID=test".into()), None);
             let track = test_track("yt:logoutinflight");
-            let leader = {
+            let resolve = || {
                 let client = Arc::clone(&client);
                 let track = track.clone();
                 std::thread::spawn(move || client.stream(&track))
             };
-
-            std::thread::sleep(Duration::from_millis(200));
+            let leader = resolve();
+            let waiter = resolve();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // The map, leader and guard own three references before a waiter joins.
+            while !counter.exists()
+                || !lock(&client.inflight)
+                    .get("logoutinflight")
+                    .is_some_and(|slot| Arc::strong_count(slot) >= 4)
+            {
+                assert!(Instant::now() < deadline, "waiter never joined prefetch");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             client.clear_session();
-
-            let resolved = leader.join().expect("leader thread");
-            assert!(
-                resolved.is_ok(),
-                "expected leader resolve to finish cleanly before cache check: {resolved:?}"
-            );
-            assert!(
-                client.cached_stream(&track.id).is_none(),
-                "stale inflight resolve should not populate stream_cache after clear_session"
-            );
+            for thread in [leader, waiter] {
+                let err = thread.join().unwrap().unwrap_err();
+                assert!(err.to_string().contains("session changed"), "{err:#}");
+            }
+            assert!(client.cached_stream(&track.id).is_none());
+            client
+                .stream(&track)
+                .expect("new session should resolve independently");
+            assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
         });
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
