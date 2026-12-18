@@ -131,6 +131,8 @@ struct InFlightResolve {
     generation: u64,
     result: Mutex<Option<Result<CachedStream, String>>>,
     cv: Condvar,
+    #[cfg(all(test, unix))]
+    waiter_entered: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -805,6 +807,8 @@ impl YouTubeClient {
                     generation: session.generation,
                     result: Mutex::new(None),
                     cv: Condvar::new(),
+                    #[cfg(all(test, unix))]
+                    waiter_entered: Default::default(),
                 });
                 inflight.insert(track_id.to_string(), Arc::clone(&slot));
                 drop(inflight);
@@ -825,9 +829,16 @@ impl YouTubeClient {
 
         // Each upstream attempt has its own timeout. Share the leader's outcome
         // across retries. InflightGuard also wakes waiters if the leader unwinds.
+        let result = lock(&slot.result);
+        // Signal once per caller under the result mutex. Publication cannot
+        // acquire it until wait_while atomically releases it to sleep.
+        #[cfg(all(test, unix))]
+        if let Some(entered) = slot.waiter_entered.get() {
+            let _ = entered.send(());
+        }
         let result = slot
             .cv
-            .wait_while(lock(&slot.result), |result| result.is_none())
+            .wait_while(result, |result| result.is_none())
             .unwrap_or_else(|err| err.into_inner());
         let resolved = result
             .as_ref()
@@ -3906,6 +3917,7 @@ printf '\000\000\000\077\000\000\000\077'
                 generation: client.session_generation(),
                 result: Mutex::new(None),
                 cv: Condvar::new(),
+                waiter_entered: Default::default(),
             });
             lock(&client.inflight).insert("retry".into(), Arc::clone(&slot));
             // Publish directly to exercise the interval before the leader's guard drops.
@@ -3954,6 +3966,7 @@ printf '\000\000\000\077\000\000\000\077'
 dir=$(dirname "$0")
 echo 1 >> "$dir/count"
 if [ ! -f "$dir/release" ]; then
+    touch "$dir/started"
     while [ -d "$dir" ] && [ ! -f "$dir/release" ]; do sleep 0.01; done
     echo "simulated failure" >&2
     exit 1
@@ -3976,7 +3989,7 @@ echo '{"User-Agent":"test","Referer":"https://www.youtube.com/"}'
             };
             let leader = resolve();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !counter.exists() {
+            while !dir.join("started").exists() {
                 assert!(
                     !leader.is_finished() && Instant::now() < deadline,
                     "leader never started"
@@ -3984,16 +3997,23 @@ echo '{"User-Agent":"test","Referer":"https://www.youtube.com/"}'
                 std::thread::sleep(Duration::from_millis(5));
             }
             let slot = lock(&client.inflight).get("failretry").unwrap().clone();
-            let expected = Arc::strong_count(&slot) + waiters;
+            let (entered, waiting) = std::sync::mpsc::channel();
+            slot.waiter_entered.set(entered).unwrap();
             let followers: Vec<_> = (0..waiters).map(|_| resolve()).collect();
+            let joined = (0..waiters).all(|_| waiting.recv_timeout(Duration::from_secs(5)).is_ok());
+            fs::write(dir.join("release"), "").unwrap();
+            assert!(joined, "waiters did not enter the blocked resolution");
+
+            let threads: Vec<_> = std::iter::once(leader).chain(followers).collect();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while Arc::strong_count(&slot) < expected && Instant::now() < deadline {
+            while !threads.iter().all(|thread| thread.is_finished()) {
+                if Instant::now() >= deadline {
+                    slot.cv.notify_all();
+                    panic!("resolution did not wake every waiter");
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let joined = Arc::strong_count(&slot) == expected && !leader.is_finished();
-            fs::write(dir.join("release"), "").unwrap();
-            assert!(joined, "waiters did not join the blocked resolution");
-            for thread in std::iter::once(leader).chain(followers) {
+            for thread in threads {
                 let err = thread.join().unwrap().unwrap_err();
                 let message = format!("{err:#}");
                 assert!(message.contains("simulated failure"));
