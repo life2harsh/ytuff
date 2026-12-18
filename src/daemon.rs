@@ -87,6 +87,7 @@ struct SharedState {
     volume: Arc<Mutex<f32>>,
     devices: Arc<Mutex<Vec<(String, bool)>>>,
     cfg: Arc<Mutex<AppConfig>>,
+    auth_reload: Mutex<()>,
     lyrics: LyricsClient,
     current_lyrics: Arc<Mutex<Option<LyricsDoc>>>,
     playback_message: Arc<Mutex<Option<String>>>,
@@ -144,6 +145,7 @@ pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
         volume: volume.clone(),
         devices: devices.clone(),
         cfg: cfg.clone(),
+        auth_reload: Mutex::new(()),
         lyrics: LyricsClient::new(paths.clone()),
         current_lyrics: Arc::new(Mutex::new(None)),
         playback_message,
@@ -472,10 +474,9 @@ fn apply_request(request: RpcRequest, state: &Arc<SharedState>) -> Result<String
                 Err(anyhow!("No lyrics found for the current track"))
             }
         }
-        RpcRequest::ReloadAuth => {
-            let fresh = AppConfig::load(&state.paths)?;
-            reload_auth(&state.sc, &state.cfg, fresh)
-        }
+        RpcRequest::ReloadAuth => reload_auth(&state.sc, &state.cfg, &state.auth_reload, || {
+            AppConfig::load(&state.paths)
+        }),
         RpcRequest::Shutdown => {
             state.shutdown.store(true, Ordering::Relaxed);
             state.pb_tx.send(PlaybackCommand::Quit)?;
@@ -600,11 +601,14 @@ fn start_runtime_monitor(state: Arc<SharedState>) {
 fn reload_auth(
     client: &SoundCloudClient,
     cfg: &Mutex<AppConfig>,
-    fresh: AppConfig,
+    auth_reload: &Mutex<()>,
+    load: impl FnOnce() -> Result<AppConfig>,
 ) -> Result<String> {
+    // Serialize from disk read through commit without blocking config readers on file I/O.
+    let _reload = auth_reload.lock().unwrap();
+    let fresh = load()?;
     // Login already verifies credentials. Reload must also work offline on logout.
     let cookie = fresh.cookie_header()?;
-    // Serialize the client update and config replacement across RPC handlers.
     let mut config = cfg.lock().unwrap();
     client.apply_session_settings(
         Some(Ql::parse(&fresh.quality)),
@@ -616,13 +620,52 @@ fn reload_auth(
 }
 
 #[test]
+fn overlapping_auth_reloads_read_and_commit_in_order() {
+    let client = SoundCloudClient::new(Ql::Med);
+    let cfg = Mutex::new(AppConfig::default());
+    let gate = Mutex::new(());
+    let (loaded, first_loaded) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let snapshot = |id: &str| AppConfig {
+        youtube_cookie_header: Some(format!("SID={id}")),
+        youtube_auth_user: Some(id.into()),
+        ..AppConfig::default()
+    };
+    std::thread::scope(|scope| {
+        let first = move || {
+            let old = snapshot("1");
+            loaded.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(old)
+        };
+        let (client, cfg, gate) = (&client, &cfg, &gate);
+        scope.spawn(move || reload_auth(client, cfg, gate, first).unwrap());
+        first_loaded.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The first snapshot is pending. A second read must be excluded here.
+        assert!(gate.try_lock().is_err());
+        assert!(cfg.try_lock().is_ok());
+        scope.spawn(move || {
+            reload_auth(client, cfg, gate, || {
+                assert_eq!(cfg.lock().unwrap().youtube_auth_user.as_deref(), Some("1"));
+                Ok(snapshot("2"))
+            })
+            .unwrap()
+        });
+        release.send(()).unwrap();
+    });
+    assert_eq!(cfg.lock().unwrap().youtube_auth_user.as_deref(), Some("2"));
+    assert_eq!(client.session_settings_for_test().3.as_deref(), Some("2"));
+}
+
+#[test]
 fn concurrent_reloads_commit_one_consistent_session_each() {
     let client = SoundCloudClient::new(Ql::Med);
     let cfg = Mutex::new(AppConfig::default());
+    let auth_reload = Mutex::new(());
     let start = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         for (quality, account) in [("low", "1"), ("high", "2")] {
-            let (client, cfg, start) = (&client, &cfg, &start);
+            let (client, cfg, start, auth_reload) = (&client, &cfg, &start, &auth_reload);
             scope.spawn(move || {
                 let fresh = AppConfig {
                     quality: quality.into(),
@@ -631,7 +674,7 @@ fn concurrent_reloads_commit_one_consistent_session_each() {
                     ..AppConfig::default()
                 };
                 start.wait();
-                reload_auth(client, cfg, fresh).unwrap();
+                reload_auth(client, cfg, auth_reload, || Ok(fresh)).unwrap();
             });
         }
     });
@@ -657,7 +700,7 @@ fn reload_auth_clears_session_without_verification() {
     let client = make_client(&signed_in).unwrap();
     let cfg = Mutex::new(signed_in);
     assert!(client.authenticated());
-    reload_auth(&client, &cfg, AppConfig::default()).unwrap();
+    reload_auth(&client, &cfg, &Mutex::new(()), || Ok(AppConfig::default())).unwrap();
     assert!(!client.authenticated());
     let cfg = cfg.lock().unwrap();
     assert!(cfg.youtube_cookie_header.is_none());

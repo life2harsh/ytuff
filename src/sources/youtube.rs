@@ -3926,6 +3926,17 @@ printf '\000\000\000\077\000\000\000\077'
     #[cfg(unix)]
     #[test]
     fn failed_inflight_resolve_notifies_waiter_and_allows_retry() {
+        check_failed_resolution_with_waiters(1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_resolution_wakes_all_joined_waiters_before_retry() {
+        check_failed_resolution_with_waiters(3);
+    }
+
+    #[cfg(unix)]
+    fn check_failed_resolution_with_waiters(waiters: usize) {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempfile::tempdir().unwrap();
@@ -3938,11 +3949,18 @@ printf '\000\000\000\077\000\000\000\077'
         }
         let counter = dir.join("count");
         let script = dir.join("yt-dlp");
-        // First invocation fails after a brief delay; second invocation succeeds.
-        let body = format!(
-            "#!/bin/sh\ncounter=\"{counter}\"\nif [ -f \"$counter\" ]; then\n  count=$(cat \"$counter\")\nelse\n  count=0\nfi\nnext=$((count + 1))\necho $next > \"$counter\"\nif [ \"$next\" -eq 1 ]; then\n  sleep 1\n  echo \"simulated failure\" >&2\n  exit 1\nfi\necho \"https://example.com/recovered?expire=9999999999&dur=120\"\necho '{{\"User-Agent\":\"test\",\"Referer\":\"https://www.youtube.com/\"}}'\n",
-            counter = counter.display(),
-        );
+        // The leader cannot fail until every waiter has joined its slot.
+        let body = r#"#!/bin/sh
+dir=$(dirname "$0")
+echo 1 >> "$dir/count"
+if [ ! -f "$dir/release" ]; then
+    while [ -d "$dir" ] && [ ! -f "$dir/release" ]; do sleep 0.01; done
+    echo "simulated failure" >&2
+    exit 1
+fi
+echo "https://example.com/recovered?expire=9999999999&dur=120"
+echo '{"User-Agent":"test","Referer":"https://www.youtube.com/"}'
+"#;
         fs::write(&script, body).expect("write fake yt-dlp");
         let mut perms = fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
@@ -3951,22 +3969,32 @@ printf '\000\000\000\077\000\000\000\077'
         with_fake_ytdlp_path(dir, || {
             let client = Arc::new(YouTubeClient::new(Ql::Low));
             let track = test_track("yt:failretry");
-            let start = Arc::new(std::sync::Barrier::new(2));
             let resolve = || {
                 let client = Arc::clone(&client);
                 let track = track.clone();
-                let start = Arc::clone(&start);
-                std::thread::spawn(move || {
-                    start.wait();
-                    client.stream(&track)
-                })
+                std::thread::spawn(move || client.stream(&track))
             };
-            let left = resolve();
-            let right = resolve();
-
-            let left_err = left.join().expect("left thread").unwrap_err();
-            let right_err = right.join().expect("right thread").unwrap_err();
-            for err in [left_err, right_err] {
+            let leader = resolve();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !counter.exists() {
+                assert!(
+                    !leader.is_finished() && Instant::now() < deadline,
+                    "leader never started"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let slot = lock(&client.inflight).get("failretry").unwrap().clone();
+            let expected = Arc::strong_count(&slot) + waiters;
+            let followers: Vec<_> = (0..waiters).map(|_| resolve()).collect();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&slot) < expected && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let joined = Arc::strong_count(&slot) == expected && !leader.is_finished();
+            fs::write(dir.join("release"), "").unwrap();
+            assert!(joined, "waiters did not join the blocked resolution");
+            for thread in std::iter::once(leader).chain(followers) {
+                let err = thread.join().unwrap().unwrap_err();
                 let message = format!("{err:#}");
                 assert!(message.contains("simulated failure"));
                 assert_eq!(message.matches("stub-launcher").count(), 2, "{message}");
@@ -3976,6 +4004,7 @@ printf '\000\000\000\077\000\000\000\077'
                 .stream(&track)
                 .expect("subsequent call should retry and succeed");
             assert!(retried.url.contains("recovered"));
+            assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
         });
     }
 
