@@ -1063,26 +1063,13 @@ impl YouTubeClient {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .context("yt-dlp returned no audio URL")?;
-        let mut headers = stdout
+        let mut download_cookie = session.cookie_header.clone().map(DownloadCookie);
+        let headers = stdout
             .lines()
-            .find_map(parse_ytdlp_headers)
+            .find_map(|line| parse_ytdlp_headers(line, &mut download_cookie))
             .unwrap_or_else(|| {
                 SessionState::stream_headers(LegacyStreamPlaybackClient::Web.user_agent())
             });
-        // yt-dlp may supply its own cookie. Never forward it to the FFmpeg process.
-        let mut download_cookie = session.cookie_header.clone().map(DownloadCookie);
-        headers.retain(|(name, value)| {
-            if name.trim().eq_ignore_ascii_case("cookie") {
-                // An explicit malformed header should be skipped, not replaced
-                // with the account cookie or allowed to block public media.
-                download_cookie = HeaderValue::from_str(value)
-                    .ok()
-                    .map(|_| DownloadCookie(value.clone()));
-                false
-            } else {
-                true
-            }
-        });
         Ok(CachedStream {
             resolution: Arc::new(()),
             download_cookie,
@@ -1667,12 +1654,24 @@ fn sapisid_hash_from_cookie(cookie_header: Option<&str>, origin: &str) -> Option
     Some(format!("SAPISIDHASH {now}_{hash}"))
 }
 
-fn parse_ytdlp_headers(line: &str) -> Option<Vec<(String, String)>> {
+fn parse_ytdlp_headers(
+    line: &str,
+    download_cookie: &mut Option<DownloadCookie>,
+) -> Option<Vec<(String, String)>> {
     let object = serde_json::from_str::<serde_json::Map<String, Value>>(line.trim()).ok()?;
-    let headers = object
-        .into_iter()
-        .filter_map(|(name, value)| value.as_str().map(|value| (name, value.to_string())))
-        .collect::<Vec<_>>();
+    let mut headers = Vec::new();
+    for (name, value) in object {
+        // Only a missing Cookie permits fallback to the stored account cookie.
+        // Inspect the key before filtering out non-string JSON values.
+        if name.trim().eq_ignore_ascii_case("cookie") {
+            *download_cookie = value
+                .as_str()
+                .filter(|raw| HeaderValue::from_str(raw).is_ok())
+                .map(|raw| DownloadCookie(raw.to_owned()));
+        } else if let Value::String(value) = value {
+            headers.push((name, value));
+        }
+    }
     (!headers.is_empty()).then_some(headers)
 }
 
@@ -2900,6 +2899,7 @@ mod tests {
     fn parses_ytdlp_stream_headers() {
         let headers = parse_ytdlp_headers(
             r#"{"User-Agent":"Mozilla/5.0","Referer":"https://www.youtube.com/"}"#,
+            &mut None,
         )
         .unwrap();
         assert!(headers.contains(&("User-Agent".to_string(), "Mozilla/5.0".to_string())));
@@ -3431,6 +3431,49 @@ done
 
     #[cfg(unix)]
     #[test]
+    fn non_string_ytdlp_cookie_never_falls_back_to_account_credentials() {
+        let client = YouTubeClient::new(Ql::Low);
+        client.apply_session(Some("SID=private".into()), None);
+        let dir = tempfile::tempdir().unwrap();
+        install_fake_ytdlp(dir.path(), 0, &dir.path().join("count"));
+        with_fake_ytdlp_path(dir.path(), || {
+            for (index, headers) in [
+                json!({"Cookie": null, "User-Agent": "test"}),
+                json!({"cOoKiE": null}),
+                json!({"Cookie": false}),
+                json!({"Cookie": 42}),
+                json!({"Cookie": ["SID=other"]}),
+                json!({"Cookie": {"SID": "other"}}),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                fs::write(
+                    dir.path().join("yt-dlp"),
+                    format!(
+                        "#!/bin/sh\necho https://example.com/audio\nprintf '%s\\n' '{}'\n",
+                        headers
+                    ),
+                )
+                .unwrap();
+                let stream = client
+                    .stream(&test_track(&format!("yt:nonstring{index}")))
+                    .unwrap();
+                let request = client.media_request(&stream).unwrap().build().unwrap();
+                assert!(!request.headers().contains_key("Cookie"), "{headers}");
+                assert!(stream
+                    .headers
+                    .iter()
+                    .all(|(name, _)| !name.eq_ignore_ascii_case("cookie")));
+                if index == 0 {
+                    assert_eq!(request.headers()["User-Agent"], "test");
+                }
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn stale_download_retry_joins_refresh_and_preserves_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let counter = dir.path().join("count");
@@ -3439,13 +3482,24 @@ done
             let client = Arc::new(YouTubeClient::new(Ql::Low));
             let track = test_track("yt:staleretry");
             let old = client.stream(&track).unwrap();
-            install_fake_ytdlp(dir.path(), 1, &counter);
-            let refresh = {
+            // Keep the refresh blocked until the second retry has joined its slot.
+            fs::write(
+                dir.path().join("yt-dlp"),
+                r#"#!/bin/sh
+dir=$(dirname "$0")
+echo 1 >> "$dir/count"
+while [ -d "$dir" ] && [ ! -f "$dir/release" ]; do sleep 0.01; done
+echo 'https://example.com/audio?expire=9999999999&dur=120'
+"#,
+            )
+            .unwrap();
+            let retry = || {
                 let client = Arc::clone(&client);
                 let track = track.clone();
                 let old = old.clone();
                 std::thread::spawn(move || client.retry_failed_download(&track, &old).unwrap())
             };
+            let refresh = retry();
             let deadline = Instant::now() + Duration::from_secs(5);
             while fs::read_to_string(&counter).unwrap().lines().count() < 2 {
                 assert!(
@@ -3454,8 +3508,22 @@ done
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let joined = client.retry_failed_download(&track, &old).unwrap();
+            let slot = lock(&client.inflight).get("staleretry").unwrap().clone();
+            let before = Arc::strong_count(&slot);
+            let waiter = retry();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&slot) == before
+                && !waiter.is_finished()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let overlapped = Arc::strong_count(&slot) > before && !refresh.is_finished();
+            fs::write(dir.path().join("release"), "").unwrap();
+            let joined = waiter.join().unwrap();
             let replacement = refresh.join().unwrap();
+            assert!(overlapped, "second retry never joined the blocked refresh");
+            assert_eq!(old.url, replacement.url);
             assert!(!Arc::ptr_eq(&replacement.resolution, &old.resolution));
             assert!(Arc::ptr_eq(&joined.resolution, &replacement.resolution));
             let late = client.retry_failed_download(&track, &old).unwrap();
