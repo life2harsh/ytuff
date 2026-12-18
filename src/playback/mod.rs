@@ -871,8 +871,7 @@ fn sink_from_remote_track_at(
         match sc_client.download_stream(&stream) {
             Ok(bytes) => bytes,
             Err(_) => {
-                sc_client.invalidate_stream(&track.id);
-                let retry = sc_client.stream(track)?;
+                let retry = sc_client.retry_failed_download(track, &stream)?;
                 sc_client.download_stream(&retry)?
             }
         }

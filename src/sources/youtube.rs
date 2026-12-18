@@ -85,6 +85,7 @@ pub struct YtStream {
     pub headers: Vec<(String, String)>,
     // Keep fallback cookies out of the headers passed to FFmpeg.
     download_cookie: Option<DownloadCookie>,
+    resolution: Arc<()>,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +140,7 @@ struct CachedStream {
     duration_secs: Option<u64>,
     headers: Vec<(String, String)>,
     download_cookie: Option<DownloadCookie>,
+    resolution: Arc<()>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -709,6 +711,7 @@ impl YouTubeClient {
             duration_secs,
             headers: cached.headers,
             download_cookie: cached.download_cookie,
+            resolution: cached.resolution,
         })
     }
 
@@ -777,7 +780,7 @@ impl YouTubeClient {
                 let mut resolved = self.resolve_stream_uncached(track_id, &session);
                 {
                     // Keep session changes serialized with both cache insertion and publication.
-                    let inflight = lock(&self.inflight);
+                    let mut inflight = lock(&self.inflight);
                     let session = lock(&self.session);
                     if session.generation != slot.generation {
                         resolved = Err(anyhow!("YouTube session changed during stream resolution"));
@@ -787,6 +790,8 @@ impl YouTubeClient {
                             .is_some_and(|current| Arc::ptr_eq(current, &slot))
                         {
                             lock(&self.stream_cache).insert(track_id.to_string(), cached.clone());
+                            // Publish and retire together so retries cannot rejoin a completed slot.
+                            inflight.remove(track_id);
                         }
                     }
 
@@ -852,11 +857,33 @@ impl YouTubeClient {
         }
     }
 
-    pub fn invalidate_stream(&self, track_id: &str) {
+    pub fn retry_failed_download(&self, track: &Track, failed: &ScStream) -> Result<ScStream> {
+        self.invalidate_stream_version(&track.id, Some(failed));
+        self.stream(track)
+    }
+
+    #[cfg(test)]
+    fn invalidate_stream(&self, track_id: &str) {
+        self.invalidate_stream_version(track_id, None);
+    }
+
+    fn invalidate_stream_version(&self, track_id: &str, failed: Option<&ScStream>) {
         let track_id = Self::video_id(track_id);
         let mut inflight = lock(&self.inflight);
-        inflight.remove(track_id);
-        lock(&self.stream_cache).remove(track_id);
+        let mut cache = lock(&self.stream_cache);
+        if let Some(failed) = failed {
+            // Even identical URLs can belong to different resolutions. An old
+            // download must never evict a replacement or cancel its refresh.
+            if !cache
+                .get(track_id)
+                .is_some_and(|cached| Arc::ptr_eq(&cached.resolution, &failed.resolution))
+            {
+                return;
+            }
+        } else {
+            inflight.remove(track_id);
+        }
+        cache.remove(track_id);
         let mut audio = lock(&self.audio_cache);
         audio.map.remove(track_id);
         audio.order.retain(|id| id != track_id);
@@ -1046,13 +1073,18 @@ impl YouTubeClient {
         let mut download_cookie = session.cookie_header.clone().map(DownloadCookie);
         headers.retain(|(name, value)| {
             if name.trim().eq_ignore_ascii_case("cookie") {
-                download_cookie = Some(DownloadCookie(value.clone()));
+                // An explicit malformed header should be skipped, not replaced
+                // with the account cookie or allowed to block public media.
+                download_cookie = HeaderValue::from_str(value)
+                    .ok()
+                    .map(|_| DownloadCookie(value.clone()));
                 false
             } else {
                 true
             }
         });
         Ok(CachedStream {
+            resolution: Arc::new(()),
             download_cookie,
             url: url.to_string(),
             expires_at: stream_expiration(url),
@@ -1510,6 +1542,7 @@ impl SessionState {
         duration: Option<u64>,
     ) -> CachedStream {
         CachedStream {
+            resolution: Arc::new(()),
             duration_secs: duration.or_else(|| stream_duration_secs(&choice.url)),
             url: choice.url,
             expires_at: choice.expires_at,
@@ -1562,7 +1595,12 @@ impl SessionState {
             return Ok(None);
         };
 
-        let cookie_map = parse_cookie_header(cookie_header);
+        let mut cookie_map = parse_cookie_header(cookie_header);
+        // Netscape records are tab-separated, one per line. Drop the whole
+        // malformed pair so its contents cannot create another record.
+        cookie_map.retain(|name, value| {
+            !name.contains(char::is_control) && !value.contains(char::is_control)
+        });
         if cookie_map.is_empty() {
             return Ok(None);
         }
@@ -3313,6 +3351,121 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn ytdlp_cookie_file_omits_malformed_records_and_preserves_valid_pairs() {
+        let client = YouTubeClient::new(Ql::Low);
+        client.apply_session(
+            Some("SID=bad\n\"continuation; bad\tname=value; PREF=ok".into()),
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        install_fake_ytdlp(dir.path(), 0, &dir.path().join("count"));
+        fs::write(dir.path().join("yt-dlp"), r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --cookies ]; then
+        expected=$(printf '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tok')
+        if [ "$(cat "$2")" = "$expected" ]; then
+            echo https://example.com/clean
+        fi
+        exit 0
+    fi
+    shift
+done
+"#).unwrap();
+        let stream = with_fake_ytdlp_path(dir.path(), || {
+            client.stream(&test_track("yt:records")).unwrap()
+        });
+        assert_eq!(stream.url, "https://example.com/clean");
+        client.apply_session(Some("SID=bad\r\n\"continuation".into()), None);
+        let session = lock(&client.session).clone();
+        assert!(session.write_ytdlp_cookie_file().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_explicit_ytdlp_cookie_allows_public_download_without_credentials() {
+        use std::io::{BufRead, BufReader};
+        let mut client = YouTubeClient::new(Ql::Low);
+        client.media_http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        client.apply_session(Some("SID=private".into()), None);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        install_fake_ytdlp(dir.path(), 0, &dir.path().join("count"));
+        let headers = json!({"Cookie": "SID=bad\nvalue", "User-Agent": "test"});
+        fs::write(
+            dir.path().join("yt-dlp"),
+            format!(
+                "#!/bin/sh\necho http://{}/audio\nprintf '%s\\n' '{}'\n",
+                listener.local_addr().unwrap(),
+                headers
+            ),
+        )
+        .unwrap();
+        let stream = with_fake_ytdlp_path(dir.path(), || {
+            client.stream(&test_track("yt:public")).unwrap()
+        });
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            for line in BufReader::new(&socket)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+            {
+                assert!(!line.to_ascii_lowercase().starts_with("cookie:"));
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+            .unwrap();
+        });
+        assert_eq!(client.download_stream(&stream).unwrap(), b"ok");
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_download_retry_joins_refresh_and_preserves_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("count");
+        install_fake_ytdlp(dir.path(), 0, &counter);
+        with_fake_ytdlp_path(dir.path(), || {
+            let client = Arc::new(YouTubeClient::new(Ql::Low));
+            let track = test_track("yt:staleretry");
+            let old = client.stream(&track).unwrap();
+            install_fake_ytdlp(dir.path(), 1, &counter);
+            let refresh = {
+                let client = Arc::clone(&client);
+                let track = track.clone();
+                let old = old.clone();
+                std::thread::spawn(move || client.retry_failed_download(&track, &old).unwrap())
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while fs::read_to_string(&counter).unwrap().lines().count() < 2 {
+                assert!(
+                    !refresh.is_finished() && Instant::now() < deadline,
+                    "refresh never started"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let joined = client.retry_failed_download(&track, &old).unwrap();
+            let replacement = refresh.join().unwrap();
+            assert!(!Arc::ptr_eq(&replacement.resolution, &old.resolution));
+            assert!(Arc::ptr_eq(&joined.resolution, &replacement.resolution));
+            let late = client.retry_failed_download(&track, &old).unwrap();
+            assert!(Arc::ptr_eq(&late.resolution, &replacement.resolution));
+            assert_eq!(fs::read_to_string(counter).unwrap().lines().count(), 2);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn invalid_cookie_does_not_discard_playable_ytdlp_url() {
         let client = YouTubeClient::new(Ql::Low);
         client.apply_session(Some("SID=bad\x7fvalue".into()), None);
@@ -3585,6 +3738,7 @@ printf '\000\000\000\077\000\000\000\077'
                     expires_at: now() + 3600,
                     duration_secs: Some(90),
                     download_cookie: None,
+                    resolution: Arc::new(()),
                     headers: vec![("User-Agent".to_string(), "test".to_string())],
                 },
             );
@@ -3762,6 +3916,7 @@ printf '\000\000\000\077\000\000\000\077'
             expires_at: now() + 3600,
             duration_secs: Some(90),
             download_cookie: None,
+            resolution: Arc::new(()),
             headers: vec![("User-Agent".to_string(), "test".to_string())],
         };
 
