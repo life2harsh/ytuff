@@ -604,10 +604,46 @@ fn reload_auth(
 ) -> Result<String> {
     // Login already verifies credentials. Reload must also work offline on logout.
     let cookie = fresh.cookie_header()?;
-    client.set_quality(Ql::parse(&fresh.quality));
-    client.apply_session(cookie, fresh.youtube_auth_user.clone());
-    *cfg.lock().unwrap() = fresh;
+    // Serialize the client update and config replacement across RPC handlers.
+    let mut config = cfg.lock().unwrap();
+    client.apply_session_settings(
+        Some(Ql::parse(&fresh.quality)),
+        cookie,
+        fresh.youtube_auth_user.clone(),
+    );
+    *config = fresh;
     Ok("YouTube session reloaded".to_string())
+}
+
+#[test]
+fn concurrent_reloads_commit_one_consistent_session_each() {
+    let client = SoundCloudClient::new(Ql::Med);
+    let cfg = Mutex::new(AppConfig::default());
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for (quality, account) in [("low", "1"), ("high", "2")] {
+            let (client, cfg, start) = (&client, &cfg, &start);
+            scope.spawn(move || {
+                let fresh = AppConfig {
+                    quality: quality.into(),
+                    youtube_cookie_header: Some(format!("SID={account}")),
+                    youtube_auth_user: Some(account.into()),
+                    ..AppConfig::default()
+                };
+                start.wait();
+                reload_auth(client, cfg, fresh).unwrap();
+            });
+        }
+    });
+    let cfg = cfg.lock().unwrap();
+    let (generation, quality, cookie, user) = client.session_settings_for_test();
+    assert_eq!(
+        generation, 2,
+        "each reload must commit exactly one session update"
+    );
+    assert_eq!(quality, Ql::parse(&cfg.quality));
+    assert_eq!(cookie, cfg.youtube_cookie_header);
+    assert_eq!(user, cfg.youtube_auth_user);
 }
 
 #[cfg(all(test, unix))]

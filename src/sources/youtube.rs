@@ -429,23 +429,36 @@ impl YouTubeClient {
         });
     }
 
-    pub fn set_quality(&self, ql: Ql) {
-        self.update_session(|session| {
-            if session.ql == ql {
-                return false;
-            }
-            session.ql = ql;
-            true
-        });
+    pub fn apply_session(&self, cookie_header: Option<String>, auth_user: Option<String>) {
+        self.apply_session_settings(None, cookie_header, auth_user);
     }
 
-    pub fn apply_session(&self, cookie_header: Option<String>, auth_user: Option<String>) {
+    pub fn apply_session_settings(
+        &self,
+        quality: Option<Ql>,
+        cookie_header: Option<String>,
+        auth_user: Option<String>,
+    ) {
         self.update_session(|session| {
+            if let Some(quality) = quality {
+                session.ql = quality;
+            }
             session.cookie_header = cookie_header.filter(|value| !value.trim().is_empty());
             session.auth_user = auth_user.filter(|value| !value.trim().is_empty());
             session.visitor_data = None;
             true
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_settings_for_test(&self) -> (u64, Ql, Option<String>, Option<String>) {
+        let session = lock(&self.session);
+        (
+            session.generation,
+            session.ql,
+            session.cookie_header.clone(),
+            session.auth_user.clone(),
+        )
     }
 
     pub fn clear_session(&self) {
@@ -728,6 +741,36 @@ impl YouTubeClient {
             .and_then(|cached| (cached.expires_at > now() + 30).then(|| cached.clone()))
     }
 
+    fn publish_resolution(
+        &self,
+        track_id: &str,
+        slot: &Arc<InFlightResolve>,
+        mut resolved: Result<CachedStream>,
+    ) -> Result<CachedStream> {
+        let mut inflight = lock(&self.inflight);
+        let session = lock(&self.session);
+        if session.generation != slot.generation {
+            resolved = Err(anyhow!("YouTube session changed during stream resolution"));
+        }
+        // Retire before waking waiters, including on failure. A newer refresh
+        // may already own the entry after invalidation.
+        if inflight
+            .get(track_id)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        {
+            if let Ok(cached) = &resolved {
+                lock(&self.stream_cache).insert(track_id.to_string(), cached.clone());
+            }
+            inflight.remove(track_id);
+        }
+        *lock(&slot.result) = Some(match &resolved {
+            Ok(stream) => Ok(stream.clone()),
+            Err(err) => Err(format!("{err:#}")),
+        });
+        slot.cv.notify_all();
+        resolved
+    }
+
     fn resolve_stream_deduped(&self, id: &str) -> Result<CachedStream> {
         let track_id = Self::video_id(id);
         struct InflightGuard<'a> {
@@ -740,15 +783,11 @@ impl YouTubeClient {
         impl Drop for InflightGuard<'_> {
             fn drop(&mut self) {
                 if !self.done {
-                    *lock(&self.slot.result) = Some(Err("stream resolve aborted".to_string()));
-                    self.slot.cv.notify_all();
-                }
-                let mut inflight = lock(&self.client.inflight);
-                if inflight
-                    .get(self.track_id)
-                    .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
-                {
-                    inflight.remove(self.track_id);
+                    let _ = self.client.publish_resolution(
+                        self.track_id,
+                        &self.slot,
+                        Err(anyhow!("stream resolve aborted")),
+                    );
                 }
             }
         }
@@ -777,33 +816,9 @@ impl YouTubeClient {
                     done: false,
                 };
 
-                let mut resolved = self.resolve_stream_uncached(track_id, &session);
-                {
-                    // Keep session changes serialized with both cache insertion and publication.
-                    let mut inflight = lock(&self.inflight);
-                    let session = lock(&self.session);
-                    if session.generation != slot.generation {
-                        resolved = Err(anyhow!("YouTube session changed during stream resolution"));
-                    } else if let Ok(cached) = &resolved {
-                        if inflight
-                            .get(track_id)
-                            .is_some_and(|current| Arc::ptr_eq(current, &slot))
-                        {
-                            lock(&self.stream_cache).insert(track_id.to_string(), cached.clone());
-                            // Publish and retire together so retries cannot rejoin a completed slot.
-                            inflight.remove(track_id);
-                        }
-                    }
-
-                    *lock(&slot.result) = Some(match &resolved {
-                        Ok(stream) => Ok(stream.clone()),
-                        Err(err) => Err(format!("{err:#}")),
-                    });
-                    slot.cv.notify_all();
-                    guard.done = true;
-                }
-
-                drop(guard);
+                let resolved = self.resolve_stream_uncached(track_id, &session);
+                let resolved = self.publish_resolution(track_id, &slot, resolved);
+                guard.done = true;
                 return resolved;
             }
         };
@@ -3881,6 +3896,35 @@ printf '\000\000\000\077\000\000\000\077'
 
     #[cfg(unix)]
     #[test]
+    fn immediate_retry_after_failure_starts_before_leader_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("count");
+        install_fake_ytdlp(dir.path(), 0, &counter);
+        with_fake_ytdlp_path(dir.path(), || {
+            let client = YouTubeClient::new(Ql::Low);
+            let slot = Arc::new(InFlightResolve {
+                generation: client.session_generation(),
+                result: Mutex::new(None),
+                cv: Condvar::new(),
+            });
+            lock(&client.inflight).insert("retry".into(), Arc::clone(&slot));
+            // Publish directly to exercise the interval before the leader's guard drops.
+            client
+                .publish_resolution("retry", &slot, Err(anyhow!("first attempt failed")))
+                .unwrap_err();
+            assert!(
+                matches!(&*lock(&slot.result), Some(Err(message)) if message == "first attempt failed")
+            );
+            assert!(!lock(&client.inflight).contains_key("retry"));
+            client
+                .stream(&test_track("yt:retry"))
+                .expect("retry should start a fresh resolution");
+            assert_eq!(fs::read_to_string(counter).unwrap().lines().count(), 1);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn failed_inflight_resolve_notifies_waiter_and_allows_retry() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -3989,7 +4033,8 @@ printf '\000\000\000\077\000\000\000\077'
         };
 
         client.insert_stream_cache_for_test("yt:qtest", sample.clone());
-        client.set_quality(Ql::High);
+        client.apply_session_settings(Some(Ql::High), None, None);
+        assert_eq!(client.quality(), Ql::High);
         assert!(client.cached_stream("yt:qtest").is_none());
 
         client.insert_stream_cache_for_test("yt:stest", sample);
