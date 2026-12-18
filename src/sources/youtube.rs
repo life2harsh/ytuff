@@ -68,13 +68,23 @@ pub struct YtState {
     pub ql: String,
 }
 
+// Preserve the resolver's cookie without requiring a valid HTTP header until download.
+#[derive(Clone)]
+struct DownloadCookie(String);
+
+impl std::fmt::Debug for DownloadCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct YtStream {
     pub url: String,
     pub duration_secs: Option<u64>,
     pub headers: Vec<(String, String)>,
     // Keep fallback cookies out of the headers passed to FFmpeg.
-    download_cookie: Option<HeaderValue>,
+    download_cookie: Option<DownloadCookie>,
 }
 
 #[derive(Clone, Debug)]
@@ -85,7 +95,7 @@ struct AccountInfo {
 }
 
 // Lock ordering invariant: never acquire `inflight` while holding `session` or `stream_cache`.
-// Valid nested order is `inflight` -> `session` / `stream_cache`.
+// Nested lock order: inflight -> session -> stream_cache -> audio_cache.
 pub struct YouTubeClient {
     http: Client,
     media_http: Client,
@@ -128,7 +138,7 @@ struct CachedStream {
     expires_at: u64,
     duration_secs: Option<u64>,
     headers: Vec<(String, String)>,
-    download_cookie: Option<HeaderValue>,
+    download_cookie: Option<DownloadCookie>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,49 +412,56 @@ impl YouTubeClient {
     }
 
     pub fn set_cookie_header(&self, cookie_header: Option<String>) {
-        lock(&self.session).cookie_header = cookie_header.filter(|value| !value.trim().is_empty());
+        self.update_session(|session| {
+            session.cookie_header = cookie_header.filter(|value| !value.trim().is_empty());
+            session.visitor_data = None;
+            true
+        });
     }
 
     pub fn set_auth_user(&self, auth_user: Option<String>) {
-        lock(&self.session).auth_user = auth_user.filter(|value| !value.trim().is_empty());
+        self.update_session(|session| {
+            session.auth_user = auth_user.filter(|value| !value.trim().is_empty());
+            session.visitor_data = None;
+            true
+        });
     }
 
     pub fn set_quality(&self, ql: Ql) {
-        let changed = {
-            let mut session = lock(&self.session);
+        self.update_session(|session| {
             if session.ql == ql {
-                false
-            } else {
-                session.ql = ql;
-                session.generation = session.generation.wrapping_add(1);
-                true
+                return false;
             }
-        };
-        if changed {
-            self.clear_caches();
-        }
+            session.ql = ql;
+            true
+        });
     }
 
     pub fn apply_session(&self, cookie_header: Option<String>, auth_user: Option<String>) {
-        {
-            let mut session = lock(&self.session);
+        self.update_session(|session| {
             session.cookie_header = cookie_header.filter(|value| !value.trim().is_empty());
             session.auth_user = auth_user.filter(|value| !value.trim().is_empty());
             session.visitor_data = None;
-            session.generation = session.generation.wrapping_add(1);
-        }
-        self.clear_caches();
+            true
+        });
     }
 
     pub fn clear_session(&self) {
         self.apply_session(None, None);
     }
 
-    fn clear_caches(&self) {
+    fn update_session(&self, update: impl FnOnce(&mut SessionState) -> bool) {
+        // Cache hits bypass inflight, so exclude readers before changing the session.
         let mut inflight = lock(&self.inflight);
-        inflight.clear();
-        lock(&self.stream_cache).clear();
-        *lock(&self.audio_cache) = AudioCacheState::default();
+        let mut session = lock(&self.session);
+        let mut streams = lock(&self.stream_cache);
+        let mut audio = lock(&self.audio_cache);
+        if update(&mut session) {
+            session.generation = session.generation.wrapping_add(1);
+            inflight.clear();
+            streams.clear();
+            *audio = AudioCacheState::default();
+        }
     }
 
     fn quality(&self) -> Ql {
@@ -864,7 +881,7 @@ impl YouTubeClient {
             Err(err) => err,
         };
 
-        self.media_request(stream)
+        self.media_request(stream)?
             .send()
             .and_then(|rsp| rsp.error_for_status())
             .context(format!(
@@ -959,13 +976,10 @@ impl YouTubeClient {
                     }
 
                     if let Some(choice) = pick_audio_stream(&json, session.ql) {
-                        let headers = session.stream_headers(
-                            client.user_agent(),
-                            VIDEO_REFERER,
-                            client.login_supported(),
-                        );
+                        let stream =
+                            session.native_stream(client, choice, video_duration_secs(&json));
                         self.check_stream_session(session)?;
-                        if let Err(err) = self.validate_stream_url(&choice.url, &headers) {
+                        if let Err(err) = self.validate_stream_url(&stream) {
                             let message = format!(
                                 "{} returned a stream URL that was rejected: {err}",
                                 client.client_name()
@@ -974,14 +988,7 @@ impl YouTubeClient {
                             last_error = Some(anyhow!(message));
                             continue;
                         }
-                        return Ok(CachedStream {
-                            duration_secs: video_duration_secs(&json)
-                                .or_else(|| stream_duration_secs(&choice.url)),
-                            url: choice.url,
-                            expires_at: choice.expires_at,
-                            download_cookie: None,
-                            headers,
-                        });
+                        return Ok(stream);
                     }
 
                     let message = format!(
@@ -1029,33 +1036,22 @@ impl YouTubeClient {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .context("yt-dlp returned no audio URL")?;
-        let headers = stdout
+        let mut headers = stdout
             .lines()
             .find_map(parse_ytdlp_headers)
             .unwrap_or_else(|| {
-                session.stream_headers(
-                    LegacyStreamPlaybackClient::Web.user_agent(),
-                    VIDEO_REFERER,
-                    true,
-                )
+                SessionState::stream_headers(LegacyStreamPlaybackClient::Web.user_agent())
             });
-
-        let download_cookie = if headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
-        {
-            None
-        } else {
-            session
-                .cookie_header
-                .as_deref()
-                .map(HeaderValue::from_str)
-                .transpose()?
-                .map(|mut cookie| {
-                    cookie.set_sensitive(true);
-                    cookie
-                })
-        };
+        // yt-dlp may supply its own cookie. Never forward it to the FFmpeg process.
+        let mut download_cookie = session.cookie_header.clone().map(DownloadCookie);
+        headers.retain(|(name, value)| {
+            if name.trim().eq_ignore_ascii_case("cookie") {
+                download_cookie = Some(DownloadCookie(value.clone()));
+                false
+            } else {
+                true
+            }
+        });
         Ok(CachedStream {
             download_cookie,
             url: url.to_string(),
@@ -1246,20 +1242,20 @@ impl YouTubeClient {
         Err(last_error.unwrap_or_else(|| anyhow!("Could not resolve YouTube track metadata")))
     }
 
-    fn media_request(&self, stream: &ScStream) -> reqwest::blocking::RequestBuilder {
-        let builder = self.media_request_from_headers(&stream.url, &stream.headers);
-        match &stream.download_cookie {
-            Some(cookie) => builder.header("Cookie", cookie.clone()),
-            None => builder,
-        }
+    fn media_request(&self, stream: &ScStream) -> Result<reqwest::blocking::RequestBuilder> {
+        self.media_request_from_headers(
+            &stream.url,
+            &stream.headers,
+            stream.download_cookie.as_ref(),
+        )
     }
 
-    // Validation must only use headers from the resolution's session snapshot.
     fn media_request_from_headers(
         &self,
         url: &str,
         headers: &[(String, String)],
-    ) -> reqwest::blocking::RequestBuilder {
+        cookie: Option<&DownloadCookie>,
+    ) -> Result<reqwest::blocking::RequestBuilder> {
         let mut builder = self.media_http.get(url).header(ACCEPT, "*/*");
         for (name, value) in headers {
             if let (Ok(name), Ok(value)) = (
@@ -1269,12 +1265,25 @@ impl YouTubeClient {
                 builder = builder.header(name, value);
             }
         }
-        builder
+        if let Some(cookie) = cookie {
+            let mut value =
+                HeaderValue::from_str(&cookie.0).context("Invalid YouTube download cookie")?;
+            value.set_sensitive(true);
+            // reqwest 0.11's single-header setter resets the sensitive flag.
+            let mut private = reqwest::header::HeaderMap::new();
+            private.insert(reqwest::header::COOKIE, value);
+            builder = builder.headers(private);
+        }
+        Ok(builder)
     }
 
-    fn validate_stream_url(&self, url: &str, headers: &[(String, String)]) -> Result<()> {
+    fn validate_stream_url(&self, stream: &CachedStream) -> Result<()> {
         let response = self
-            .media_request_from_headers(url, headers)
+            .media_request_from_headers(
+                &stream.url,
+                &stream.headers,
+                stream.download_cookie.as_ref(),
+            )?
             .header(RANGE, "bytes=0-0")
             .send()?
             .error_for_status()?;
@@ -1291,7 +1300,7 @@ impl YouTubeClient {
     fn download_stream_by_range(&self, stream: &ScStream) -> Result<Vec<u8>> {
         let first_end = STREAM_DOWNLOAD_CHUNK_BYTES.saturating_sub(1);
         let first = self
-            .media_request(stream)
+            .media_request(stream)?
             .header(RANGE, format!("bytes=0-{first_end}"))
             .send()?
             .error_for_status()?;
@@ -1327,7 +1336,7 @@ impl YouTubeClient {
             let start = out.len() as u64;
             let end = (start + STREAM_DOWNLOAD_CHUNK_BYTES - 1).min(total - 1);
             let chunk = self
-                .media_request(stream)
+                .media_request(stream)?
                 .header(RANGE, format!("bytes={start}-{end}"))
                 .send()
                 .with_context(|| format!("Could not request stream bytes {start}-{end}"))?
@@ -1487,24 +1496,26 @@ impl YouTubeClient {
 }
 
 impl SessionState {
-    fn stream_headers(
-        &self,
-        user_agent: &str,
-        referer: &str,
-        include_auth: bool,
-    ) -> Vec<(String, String)> {
-        let mut headers = vec![
+    fn stream_headers(user_agent: &str) -> Vec<(String, String)> {
+        vec![
             ("User-Agent".to_string(), user_agent.to_string()),
-            ("Referer".to_string(), referer.to_string()),
-        ];
+            ("Referer".to_string(), VIDEO_REFERER.to_string()),
+        ]
+    }
 
-        if include_auth {
-            if let Some(cookie) = self.cookie_header.clone() {
-                headers.push(("Cookie".to_string(), cookie));
-            }
+    fn native_stream(
+        &self,
+        client: LegacyStreamPlaybackClient,
+        choice: AudioChoice,
+        duration: Option<u64>,
+    ) -> CachedStream {
+        CachedStream {
+            duration_secs: duration.or_else(|| stream_duration_secs(&choice.url)),
+            url: choice.url,
+            expires_at: choice.expires_at,
+            headers: Self::stream_headers(client.user_agent()),
+            download_cookie: self.cookie_header.clone().map(DownloadCookie),
         }
-
-        headers
     }
 
     fn with_stream_player_auth(
@@ -3268,6 +3279,143 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn session_update_excludes_cache_readers_until_invalidation() {
+        let client = YouTubeClient::new(Ql::Low);
+        client.apply_session(Some("SID=first".into()), None);
+        let old = lock(&client.session).clone().native_stream(
+            LegacyStreamPlaybackClient::Web,
+            AudioChoice {
+                url: "https://example.com/old".into(),
+                bitrate: 128000,
+                expires_at: now() + 3600,
+            },
+            None,
+        );
+        client.insert_stream_cache_for_test("yt:old", old);
+        assert!(client
+            .cached_stream("yt:old")
+            .unwrap()
+            .download_cookie
+            .is_some());
+        client.update_session(|session| {
+            session.cookie_header = Some("SID=second".into());
+            // Probe the exact transition instead of trying to hit it with a sleep.
+            assert!(client.stream_cache.try_lock().is_err());
+            assert!(client.audio_cache.try_lock().is_err());
+            assert!(client.inflight.try_lock().is_err());
+            true
+        });
+        assert!(client.cached_stream("yt:old").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_cookie_does_not_discard_playable_ytdlp_url() {
+        let client = YouTubeClient::new(Ql::Low);
+        client.apply_session(Some("SID=bad\x7fvalue".into()), None);
+        let dir = tempfile::tempdir().unwrap();
+        install_fake_ytdlp(dir.path(), 0, &dir.path().join("count"));
+        let stream =
+            with_fake_ytdlp_path(dir.path(), || client.stream(&test_track("yt:odd")).unwrap());
+        assert!(stream.url.starts_with("https://example.com/audio"));
+        let err = client.download_stream(&stream).unwrap_err();
+        assert!(err.to_string().contains("Invalid YouTube download cookie"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ytdlp_missing_headers_and_explicit_cookies_stay_out_of_playback_headers() {
+        let client = YouTubeClient::new(Ql::Low);
+        client.apply_session(Some("SID=stored".into()), None);
+        let dir = tempfile::tempdir().unwrap();
+        install_fake_ytdlp(dir.path(), 0, &dir.path().join("count"));
+        with_fake_ytdlp_path(dir.path(), || {
+            for (id, extra, expected) in [
+                ("yt:noheaders", "", "SID=stored"),
+                (
+                    "yt:explicit",
+                    r#"{"cOoKiE":"SID=explicit","User-Agent":"test"}"#,
+                    "SID=explicit",
+                ),
+            ] {
+                fs::write(
+                    dir.path().join("yt-dlp"),
+                    format!("#!/bin/sh\necho https://example.com/audio\necho '{extra}'\n"),
+                )
+                .unwrap();
+                let stream = client.stream(&test_track(id)).unwrap();
+                assert!(stream
+                    .headers
+                    .iter()
+                    .all(|(name, _)| !name.eq_ignore_ascii_case("cookie")));
+                let request = client.media_request(&stream).unwrap().build().unwrap();
+                assert_eq!(request.headers()["Cookie"], expected);
+                assert!(request.headers()["Cookie"].is_sensitive());
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_validation_and_download_send_the_same_private_cookie() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = YouTubeClient::new(Ql::Low);
+        client.media_http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        client.apply_session(Some("SID=native".into()), None);
+        let session = lock(&client.session).clone();
+        let stream = session.native_stream(
+            LegacyStreamPlaybackClient::Web,
+            AudioChoice {
+                url: format!("http://{}/audio", listener.local_addr().unwrap()),
+                bitrate: 128000,
+                expires_at: now() + 3600,
+            },
+            None,
+        );
+        assert!(stream
+            .headers
+            .iter()
+            .all(|(name, _)| !name.eq_ignore_ascii_case("cookie")));
+        let server = std::thread::spawn(move || {
+            for validation in [true, false] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let headers = BufReader::new(&socket)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert!(headers
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("cookie: SID=native")));
+                assert_eq!(
+                    headers
+                        .iter()
+                        .any(|line| line.eq_ignore_ascii_case("range: bytes=0-0")),
+                    validation
+                );
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                )
+                .unwrap();
+            }
+        });
+        client.validate_stream_url(&stream).unwrap();
+        client.insert_stream_cache_for_test("yt:native", stream);
+        let resolved = client.stream(&test_track("yt:native")).unwrap();
+        assert_eq!(client.download_stream(&resolved).unwrap(), b"ok");
+        server.join().unwrap();
     }
 
     #[cfg(unix)]

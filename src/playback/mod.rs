@@ -1306,7 +1306,9 @@ fn ffmpeg_header_arg(headers: &[(String, String)]) -> String {
 
     for (name, value) in headers {
         let name = name.trim();
-        if name.is_empty() || name.contains(':') {
+        if name.eq_ignore_ascii_case("cookie")
+            || reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+        {
             continue;
         }
 
@@ -3019,6 +3021,15 @@ mod tests {
         PLAYBACK_FINISH_DEBOUNCE,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn ffmpeg_arguments_exclude_cookie_headers() {
+        let arg = super::ffmpeg_header_arg(&[
+            (" cOoKiE ".into(), "SID=secret".into()),
+            ("User-Agent".into(), "player".into()),
+        ]);
+        assert_eq!(arg, "User-Agent: player\r\n");
+    }
 
     #[test]
     fn playback_completion_waits_for_debounce_when_not_near_track_end() {
