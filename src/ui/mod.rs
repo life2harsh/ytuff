@@ -888,8 +888,8 @@ fn view_kind_from_browse_hint(hint: BrowseHint) -> ViewKind {
 pub fn run_ui(
     core: Core,
     pb: PlaybackHandle,
-    sc_cli: Arc<Mutex<SoundCloudClient>>,
-    playback_sc_cli: Arc<Mutex<SoundCloudClient>>,
+    sc_cli: Arc<SoundCloudClient>,
+    playback_sc_cli: Arc<SoundCloudClient>,
     paths: AppPaths,
     cfg: Arc<Mutex<AppConfig>>,
 ) -> anyhow::Result<()> {
@@ -1401,38 +1401,46 @@ fn shutdown_daemon_from_cfg(cfg: &Arc<Mutex<AppConfig>>) -> Result<(), String> {
 }
 
 fn apply_auth_session(
-    clients: &[Arc<Mutex<SoundCloudClient>>],
+    clients: &[Arc<SoundCloudClient>],
     cfg: &Arc<Mutex<AppConfig>>,
     paths: &AppPaths,
     session: AuthSession,
 ) -> Result<ScState, String> {
-    let mut verified = clients
-        .first()
-        .ok_or_else(|| "No YouTube client is available".to_string())?
-        .lock()
-        .unwrap()
-        .clone();
-    verified.set_cookie_header(Some(session.cookie_header.clone()));
-    verified.set_auth_user(session.auth_user.clone());
-    let state = verified.login().map_err(|err| err.to_string())?;
+    if clients.is_empty() {
+        return Err("No YouTube client is available".to_string());
+    }
+
+    let verifier = {
+        let cfg = cfg.lock().unwrap();
+        SoundCloudClient::new(Ql::parse(&cfg.quality))
+    };
+    verifier.apply_session(
+        Some(session.cookie_header.clone()),
+        session.auth_user.clone(),
+    );
+    let state = verifier.login().map_err(|err| err.to_string())?;
 
     {
         let mut cfg = cfg.lock().unwrap();
-        cfg.youtube_cookie_header = Some(session.cookie_header);
+        cfg.youtube_cookie_header = Some(session.cookie_header.clone());
         cfg.youtube_cookie_file = None;
-        cfg.youtube_auth_user = session.auth_user;
+        cfg.youtube_auth_user = session.auth_user.clone();
         cfg.save(paths).map_err(|err| err.to_string())?;
     }
 
     for client in clients {
-        *client.lock().unwrap() = verified.clone();
+        client.apply_session(
+            Some(session.cookie_header.clone()),
+            session.auth_user.clone(),
+        );
     }
+
     reload_daemon_auth(cfg)?;
     Ok(state)
 }
 
 fn clear_auth_session(
-    clients: &[Arc<Mutex<SoundCloudClient>>],
+    clients: &[Arc<SoundCloudClient>],
     cfg: &Arc<Mutex<AppConfig>>,
     paths: &AppPaths,
 ) -> Result<ScState, String> {
@@ -1447,13 +1455,9 @@ fn clear_auth_session(
     let first = clients
         .first()
         .ok_or_else(|| "No YouTube client is available".to_string())?;
-    let state = first
-        .lock()
-        .unwrap()
-        .logout()
-        .map_err(|err| err.to_string())?;
+    let state = first.logout().map_err(|err| err.to_string())?;
     for client in clients.iter().skip(1) {
-        let _ = client.lock().unwrap().logout();
+        let _ = client.logout();
     }
     reload_daemon_auth(cfg)?;
     Ok(state)
@@ -1467,15 +1471,15 @@ fn reload_daemon_auth(cfg: &Arc<Mutex<AppConfig>>) -> Result<(), String> {
 }
 
 fn make_client_from_cfg(cfg: &AppConfig) -> Result<SoundCloudClient, String> {
-    let mut client = SoundCloudClient::new(Ql::parse(&cfg.quality));
+    let client = SoundCloudClient::new(Ql::parse(&cfg.quality));
     client.set_cookie_header(cfg.cookie_header().map_err(|err| err.to_string())?);
     client.set_auth_user(cfg.youtube_auth_user.clone());
     Ok(client)
 }
 
 fn start_sc(
-    sc: Arc<Mutex<SoundCloudClient>>,
-    playback_sc: Arc<Mutex<SoundCloudClient>>,
+    sc: Arc<SoundCloudClient>,
+    playback_sc: Arc<SoundCloudClient>,
     paths: AppPaths,
     cfg: Arc<Mutex<AppConfig>>,
 ) -> ScSrv {
@@ -1486,26 +1490,17 @@ fn start_sc(
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 ScReq::Init => {
-                    let mut client = sc.lock().unwrap();
-                    let st = client.state();
+                    let st = sc.state();
                     let _ = etx.send(ScEvt::State(st));
-                    let res = client.account_feed(28, 12).map_err(|e| e.to_string());
+                    let res = sc.account_feed(28, 12).map_err(|e| e.to_string());
                     let _ = etx.send(ScEvt::View("Home".to_string(), ViewKind::Generic, res));
                 }
                 ScReq::Home => {
-                    let res = sc
-                        .lock()
-                        .unwrap()
-                        .account_feed(28, 12)
-                        .map_err(|e| e.to_string());
+                    let res = sc.account_feed(28, 12).map_err(|e| e.to_string());
                     let _ = etx.send(ScEvt::View("Home".to_string(), ViewKind::Generic, res));
                 }
                 ScReq::Library => {
-                    let res = sc
-                        .lock()
-                        .unwrap()
-                        .library_playlists(40)
-                        .map_err(|e| e.to_string());
+                    let res = sc.library_playlists(40).map_err(|e| e.to_string());
                     let _ = etx.send(ScEvt::View(
                         "My Playlists".to_string(),
                         ViewKind::Generic,
@@ -1513,11 +1508,7 @@ fn start_sc(
                     ));
                 }
                 ScReq::Browse(id, title, hint) => {
-                    let res = sc
-                        .lock()
-                        .unwrap()
-                        .browse_page(&id, 120)
-                        .map_err(|e| e.to_string());
+                    let res = sc.browse_page(&id, 120).map_err(|e| e.to_string());
                     match res {
                         Ok((resolved_title, items)) => {
                             if items.is_empty() {
@@ -1546,8 +1537,6 @@ fn start_sc(
                 }
                 ScReq::ResolveCollection(id, title, kind, action) => {
                     let res = sc
-                        .lock()
-                        .unwrap()
                         .browse_page(&id, 120)
                         .map(|(resolved_title, items)| {
                             let view_title = if resolved_title.trim().is_empty() {
@@ -1578,12 +1567,8 @@ fn start_sc(
                     }
                 }
                 ScReq::Search(q) => {
-                    let res = sc
-                        .lock()
-                        .unwrap()
-                        .search_catalog(&q, 48)
-                        .map_err(|e| e.to_string());
-                    let st = sc.lock().unwrap().state();
+                    let res = sc.search_catalog(&q, 48).map_err(|e| e.to_string());
+                    let st = sc.state();
                     let _ = etx.send(ScEvt::View(
                         format!("Search: {}", q),
                         ViewKind::Generic,
@@ -1592,11 +1577,7 @@ fn start_sc(
                     let _ = etx.send(ScEvt::State(st));
                 }
                 ScReq::Suggest(q) => {
-                    let res = sc
-                        .lock()
-                        .unwrap()
-                        .search_suggestions(&q, 8)
-                        .map_err(|e| e.to_string());
+                    let res = sc.search_suggestions(&q, 8).map_err(|e| e.to_string());
                     let _ = etx.send(ScEvt::Suggest(q, res));
                 }
                 ScReq::Login => {
@@ -1607,16 +1588,12 @@ fn start_sc(
                     match res {
                         Ok(st) => {
                             let _ = etx.send(ScEvt::State(st));
-                            let res = sc
-                                .lock()
-                                .unwrap()
-                                .account_feed(28, 12)
-                                .map_err(|e| e.to_string());
+                            let res = sc.account_feed(28, 12).map_err(|e| e.to_string());
                             let _ =
                                 etx.send(ScEvt::View("Home".to_string(), ViewKind::Generic, res));
                         }
                         Err(e) => {
-                            let mut st = sc.lock().unwrap().state();
+                            let mut st = sc.state();
                             st.msg = Some(e);
                             let _ = etx.send(ScEvt::State(st));
                         }
@@ -1628,23 +1605,19 @@ fn start_sc(
                     match res {
                         Ok(st) => {
                             let _ = etx.send(ScEvt::State(st));
-                            let res = sc
-                                .lock()
-                                .unwrap()
-                                .account_feed(28, 12)
-                                .map_err(|e| e.to_string());
+                            let res = sc.account_feed(28, 12).map_err(|e| e.to_string());
                             let _ =
                                 etx.send(ScEvt::View("Home".to_string(), ViewKind::Generic, res));
                         }
                         Err(e) => {
-                            let mut st = sc.lock().unwrap().state();
+                            let mut st = sc.state();
                             st.msg = Some(e);
                             let _ = etx.send(ScEvt::State(st));
                         }
                     }
                 }
                 ScReq::Art(key, url) => {
-                    let dat = sc.lock().unwrap().art(&url).map_err(|e| e.to_string());
+                    let dat = sc.art(&url).map_err(|e| e.to_string());
                     let _ = etx.send(ScEvt::Art(key, dat));
                 }
                 ScReq::Lyrics(track) => {
@@ -1655,12 +1628,7 @@ fn start_sc(
                     let res = track
                         .remote_video_id()
                         .ok_or_else(|| "selected track is not a YouTube song".to_string())
-                        .and_then(|video_id| {
-                            sc.lock()
-                                .unwrap()
-                                .like_song(video_id)
-                                .map_err(|err| err.to_string())
-                        })
+                        .and_then(|video_id| sc.like_song(video_id).map_err(|err| err.to_string()))
                         .map(|_| format!("liked '{}' on YouTube Music", track.title));
                     let _ = etx.send(ScEvt::Notice(match res {
                         Ok(msg) => msg,
@@ -1673,10 +1641,10 @@ fn start_sc(
                     let etx_clone = etx.clone();
                     std::thread::spawn(move || {
                         let out_dir = cfg_snapshot.effective_downloads_dir(&paths_clone);
-                        let res = make_client_from_cfg(&cfg_snapshot).and_then(|mut client| {
+                        let res = make_client_from_cfg(&cfg_snapshot).and_then(|client| {
                             let total = tracks.len();
                             for track in &tracks {
-                                download_track(track, &mut client, DownloadFormat::M4a, &out_dir)
+                                download_track(track, &client, DownloadFormat::M4a, &out_dir)
                                     .map_err(|err| err.to_string())?;
                             }
                             Ok(format!(
@@ -1697,7 +1665,7 @@ fn start_sc(
                     let etx_clone = etx.clone();
                     std::thread::spawn(move || {
                         let out_dir = cfg_snapshot.effective_downloads_dir(&paths_clone);
-                        let res = make_client_from_cfg(&cfg_snapshot).and_then(|mut client| {
+                        let res = make_client_from_cfg(&cfg_snapshot).and_then(|client| {
                             let (title, items) = client
                                 .browse_page(&id, 200)
                                 .map_err(|err| err.to_string())?;
@@ -1714,7 +1682,7 @@ fn start_sc(
                             }
                             let total = playable.len();
                             for track in &playable {
-                                download_track(track, &mut client, DownloadFormat::M4a, &out_dir)
+                                download_track(track, &client, DownloadFormat::M4a, &out_dir)
                                     .map_err(|err| err.to_string())?;
                             }
                             Ok(format!(

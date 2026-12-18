@@ -4,7 +4,7 @@ use crate::sources::{local, soundcloud::SoundCloudClient};
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 
-pub fn resolve_input(core: &Core, client: &mut SoundCloudClient, input: &str) -> Result<Track> {
+pub fn resolve_input(core: &Core, client: &SoundCloudClient, input: &str) -> Result<Track> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("Input cannot be empty"));
