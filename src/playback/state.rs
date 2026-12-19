@@ -832,6 +832,50 @@ impl PlayerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::track::{Acc, Track};
+    use std::path::PathBuf;
+
+    fn local_track(id: &str, dur: u64) -> Track {
+        Track::new_local(
+            id.to_string(),
+            PathBuf::from(format!("/music/{id}.mp3")),
+            format!("Title {id}"),
+            Some("Artist".to_string()),
+            Some(dur),
+        )
+    }
+
+    fn remote_track(id: &str, dur: u64) -> Track {
+        Track::new_sc(
+            id.to_string(),
+            format!("Remote {id}"),
+            Some("Artist".to_string()),
+            None,
+            Some(dur),
+            Some(format!("https://example.com/{id}")),
+            None,
+            None,
+            Some(Acc::Play),
+        )
+    }
+
+    fn start_and_prepare(state: &mut PlayerState, core: &Core, id: &str, dur: u64, now: Instant) {
+        let effects = state.apply(Event::PlayTrack(id.to_string(), TrackStartMode::InQueue), core);
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id: pid, .. } if pid == id)));
+        state.apply(
+            Event::Prepared {
+                id: id.to_string(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Ok(dur),
+                now,
+            },
+            core,
+        );
+    }
 
     #[test]
     fn playback_completion_waits_for_debounce_when_not_near_track_end() {
@@ -902,5 +946,238 @@ mod tests {
             &mut missing_since,
             now + OUTPUT_DEVICE_MISSING_GRACE,
         ));
+    }
+
+    #[test]
+    fn next_and_prev_with_repeat_off_all_one() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120), local_track("b", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+
+        // Repeat Off: Next advances through queue, then stops when empty.
+        core.enqueue("b".to_string());
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        state.apply(Event::Next, &core);
+        assert_eq!(core.cur_id().as_deref(), Some("b"));
+        state.apply(
+            Event::Prepared {
+                id: "b".to_string(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Ok(120),
+                now,
+            },
+            &core,
+        );
+
+        // Prev within 3 seconds goes to previous track in history.
+        let prev_effects = state.apply(Event::Prev(now + Duration::from_secs(2)), &core);
+        assert_eq!(core.cur_id().as_deref(), Some("a"));
+        assert!(prev_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id, .. } if id == "a")));
+        state.apply(
+            Event::Prepared {
+                id: "a".to_string(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Ok(120),
+                now,
+            },
+            &core,
+        );
+
+        // Prev after 3 seconds restarts current track in place.
+        let restart_effects = state.apply(Event::Prev(now + Duration::from_secs(10)), &core);
+        assert!(restart_effects
+            .iter()
+            .any(|e| matches!(e, Effect::RestartInPlace(id) if id == "a")));
+
+        // Repeat Off with empty queue stops playback on Next.
+        let stop_effects = state.apply(Event::Next, &core);
+        assert_eq!(core.cur_id(), None);
+        assert!(stop_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Message(m) if m.contains("no next track"))));
+
+        // Repeat All with single track restarts the same track on Next.
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        state.apply(Event::ToggleRepeat, &core);
+        assert_eq!(state.repeat_mode, RepeatMode::All);
+        let repeat_all_effects = state.apply(Event::Next, &core);
+        assert!(repeat_all_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id, .. } if id == "a")));
+
+        // Repeat One restarts current track when it finishes.
+        state.apply(Event::ToggleRepeat, &core);
+        assert_eq!(state.repeat_mode, RepeatMode::One);
+        start_and_prepare(&mut state, &core, "a", 10, now);
+        let finish_effects = state.apply(
+            Event::Tick {
+                now: now + Duration::from_secs(10),
+                sink_empty: true,
+                available_devices: None,
+            },
+            &core,
+        );
+        assert!(finish_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id, .. } if id == "a")));
+    }
+
+    #[test]
+    fn shuffle_on_and_off_inside_collection() {
+        let core = Core::new();
+        let ids: Vec<String> = (1..=5).map(|i| format!("t{i}")).collect();
+        core.put_tracks(ids.iter().map(|id| local_track(id, 100)).collect());
+        core.put_tracks(vec![local_track("extra", 100)]);
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+
+        state.apply(
+            Event::PlayCollection(ids.clone(), 0, CollectionKind::Playlist),
+            &core,
+        );
+        assert_eq!(core.cur_id().as_deref(), Some("t1"));
+        assert_eq!(core.q_ids(), vec!["t2", "t3", "t4", "t5"]);
+
+        // External non-collection track queued after collection.
+        core.enqueue("extra".to_string());
+
+        // Turn shuffle on: keeps collection tracks + trailing extra.
+        let on_effects = state.apply(Event::ToggleShuffle, &core);
+        assert!(state.shuffle_enabled);
+        assert!(on_effects.contains(&Effect::NotifyShuffle(true)));
+        let shuffled = core.q_ids();
+        assert_eq!(shuffled.last().map(String::as_str), Some("extra"));
+        let mut shuffled_col: Vec<_> = shuffled[..4].to_vec();
+        shuffled_col.sort();
+        assert_eq!(shuffled_col, vec!["t2", "t3", "t4", "t5"]);
+
+        // Turn shuffle off: restores original collection order with trailing extra.
+        let off_effects = state.apply(Event::ToggleShuffle, &core);
+        assert!(!state.shuffle_enabled);
+        assert!(off_effects.contains(&Effect::NotifyShuffle(false)));
+        assert_eq!(core.q_ids(), vec!["t2", "t3", "t4", "t5", "extra"]);
+    }
+
+    #[test]
+    fn autoplay_refills_at_threshold() {
+        let core = Core::new();
+        let tracks: Vec<Track> = (0..=AUTOPLAY_REFILL_THRESHOLD)
+            .map(|i| remote_track(&format!("r{i}"), 180))
+            .collect();
+        core.put_tracks(tracks);
+        let mut state = PlayerState::new(true, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+
+        // At threshold (4 queued): Prepared should NOT trigger autoplay seed.
+        for i in 1..=AUTOPLAY_REFILL_THRESHOLD {
+            core.enqueue(format!("r{i}"));
+        }
+        state.apply(
+            Event::PlayTrack("r0".to_string(), TrackStartMode::InQueue),
+            &core,
+        );
+        let effects_at_threshold = state.apply(
+            Event::Prepared {
+                id: "r0".to_string(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Ok(180),
+                now,
+            },
+            &core,
+        );
+        assert!(!effects_at_threshold
+            .iter()
+            .any(|e| matches!(e, Effect::SeedAutoplay { .. })));
+
+        // Below threshold (3 queued): Next triggers sync SeedAutoplay before advancing.
+        core.dequeue();
+        assert_eq!(core.q_ids().len(), AUTOPLAY_REFILL_THRESHOLD - 1);
+        let next_effects = state.apply(Event::Next, &core);
+        assert!(next_effects.contains(&Effect::SeedAutoplay {
+            seed_id: "r0".to_string(),
+            sync: true,
+        }));
+    }
+
+    #[test]
+    fn track_does_not_finish_while_paused() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 10), local_track("b", 10)]);
+        core.enqueue("b".to_string());
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 10, now);
+        state.apply(Event::Pause(now + Duration::from_secs(5)), &core);
+        assert!(state.is_paused);
+
+        let effects = state.apply(
+            Event::Tick {
+                now: now + Duration::from_secs(20),
+                sink_empty: true,
+                available_devices: None,
+            },
+            &core,
+        );
+        assert!(effects.is_empty());
+        assert_eq!(core.cur_id().as_deref(), Some("a"));
+        assert_eq!(core.q_ids(), vec!["b"]);
+    }
+
+    #[test]
+    fn device_loss_and_recovery_preserves_track_and_position() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        let t_lost = now + Duration::from_secs(17);
+
+        // First missing observation starts grace timer without recovering yet.
+        let first = state.apply(
+            Event::Tick {
+                now: t_lost,
+                sink_empty: false,
+                available_devices: Some(vec!["Speakers".to_string()]),
+            },
+            &core,
+        );
+        assert!(first.is_empty());
+
+        // After OUTPUT_DEVICE_MISSING_GRACE, recovery preserves track & position.
+        let t_recover = t_lost + OUTPUT_DEVICE_MISSING_GRACE;
+        let second = state.apply(
+            Event::Tick {
+                now: t_recover,
+                sink_empty: false,
+                available_devices: Some(vec!["Speakers".to_string()]),
+            },
+            &core,
+        );
+        assert_eq!(
+            second,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 19,
+                was_playing: true,
+            }]
+        );
+        assert_eq!(core.cur_id().as_deref(), Some("a"));
+        assert_eq!(state.elapsed_before_pause, 19);
+
+        state.finish_output_rebuild("Speakers".to_string(), Some(120), true, false, t_recover);
+        assert!(state.has_stream_handle);
+        assert!(state.has_sink);
+        assert_eq!(state.current_device_name.as_deref(), Some("Speakers"));
+        assert_eq!(state.position_at(t_recover), 19);
     }
 }
