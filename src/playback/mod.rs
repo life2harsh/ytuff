@@ -1,15 +1,20 @@
+mod state;
+
 use crate::core::track::Track;
 use crate::core::Core;
 use crate::media_controls::MediaSession;
 use crate::proxy::apply_command_proxy;
 use crate::sources::soundcloud::SoundCloudClient;
-use rand::seq::SliceRandom;
 use rodio::buffer::SamplesBuffer;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use rustfft::{algorithm::Radix4, Fft, FftDirection};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use state::{
+    non_collection_queue_ids, output_recovery_needed, playback_completion_confirmed, shuffle_queue,
+    sync_collection_queue, ActiveCollection, AUTOPLAY_REFILL_THRESHOLD,
+};
+pub use state::{CollectionKind, RepeatMode};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Cursor, ErrorKind, Read, Seek};
 use std::panic::{self, AssertUnwindSafe};
@@ -32,7 +37,6 @@ use symphonia::default::{get_codecs, get_probe};
 
 const AUTOPLAY_FETCH_LIMIT: usize = 24;
 const AUTOPLAY_TARGET_QUEUE_LEN: usize = 12;
-const AUTOPLAY_REFILL_THRESHOLD: usize = 4;
 
 const FFMPEG_CHANNELS: u16 = 2;
 const FFMPEG_SAMPLE_RATE: u32 = 48_000;
@@ -41,8 +45,6 @@ const FFMPEG_START_TIMEOUT: Duration = Duration::from_secs(10);
 const FFMPEG_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 const FFMPEG_RECV_TIMEOUT: Duration = Duration::from_millis(100);
 const FFMPEG_BUFFER_CHUNKS: usize = 32;
-const PLAYBACK_FINISH_DEBOUNCE: Duration = Duration::from_millis(500);
-const OUTPUT_DEVICE_MISSING_GRACE: Duration = Duration::from_secs(2);
 
 #[allow(dead_code)]
 pub enum PlaybackCommand {
@@ -188,37 +190,6 @@ impl std::fmt::Debug for PlaybackCommand {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CollectionKind {
-    Playlist,
-    Album,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RepeatMode {
-    Off,
-    All,
-    One,
-}
-
-impl RepeatMode {
-    fn cycle(self) -> Self {
-        match self {
-            Self::Off => Self::All,
-            Self::All => Self::One,
-            Self::One => Self::Off,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "repeat off",
-            Self::All => "repeat all",
-            Self::One => "repeat one",
-        }
-    }
-}
-
 pub struct PlaybackHandle {
     pub tx: Sender<PlaybackCommand>,
     pub position_rx: Arc<Mutex<Option<(u64, u64, bool)>>>,
@@ -229,136 +200,6 @@ pub struct PlaybackHandle {
     pub volume_rx: Receiver<f32>,
     pub visualizer_rx: Receiver<Vec<f32>>,
     pub msg_rx: Receiver<String>,
-}
-
-#[derive(Debug, Clone)]
-struct ActiveCollection {
-    all_ids: Vec<String>,
-    kind: CollectionKind,
-    cycle_scope: Vec<String>,
-    cycle_order: Vec<String>,
-}
-
-impl ActiveCollection {
-    fn new(
-        ids: Vec<String>,
-        start_index: usize,
-        kind: CollectionKind,
-        shuffle: bool,
-    ) -> Option<Self> {
-        if ids.is_empty() || start_index >= ids.len() {
-            return None;
-        }
-
-        let cycle_scope = ids[start_index..].to_vec();
-        let cycle_order = collection_order_from_scope(&cycle_scope, kind, shuffle);
-        Some(Self {
-            all_ids: ids,
-            kind,
-            cycle_scope,
-            cycle_order,
-        })
-    }
-
-    fn contains(&self, id: &str) -> bool {
-        self.cycle_order.iter().any(|candidate| candidate == id)
-    }
-
-    fn is_playlist(&self) -> bool {
-        self.kind == CollectionKind::Playlist
-    }
-
-    fn current_id(&self) -> Option<&str> {
-        self.cycle_order.first().map(String::as_str)
-    }
-
-    fn set_current(&mut self, current_id: &str) -> bool {
-        let order_pos = match self
-            .cycle_order
-            .iter()
-            .position(|candidate| candidate == current_id)
-        {
-            Some(pos) => pos,
-            None => return false,
-        };
-        if order_pos > 0 {
-            self.cycle_order = self.cycle_order[order_pos..].to_vec();
-        }
-
-        if self.cycle_scope.first().map(String::as_str) == Some(current_id) {
-            return true;
-        }
-
-        let mut next_scope = vec![current_id.to_string()];
-        next_scope.extend(
-            self.cycle_scope
-                .iter()
-                .skip(1)
-                .filter(|candidate| candidate.as_str() != current_id)
-                .cloned(),
-        );
-        self.cycle_scope = next_scope;
-        true
-    }
-
-    fn rebuild_order(&mut self, shuffle: bool) {
-        self.cycle_order = collection_order_from_scope(&self.cycle_scope, self.kind, shuffle);
-    }
-
-    fn restart_cycle(&mut self, shuffle: bool) {
-        self.cycle_scope = self.all_ids.clone();
-        self.rebuild_order(shuffle);
-    }
-}
-
-fn collection_order_from_scope(
-    scope: &[String],
-    _kind: CollectionKind,
-    shuffle: bool,
-) -> Vec<String> {
-    let Some((current, rest)) = scope.split_first() else {
-        return Vec::new();
-    };
-
-    let mut order = vec![current.clone()];
-    let mut remaining = rest.to_vec();
-    if shuffle && remaining.len() > 1 {
-        remaining.shuffle(&mut rand::thread_rng());
-    }
-    order.extend(remaining);
-    order
-}
-
-fn sync_collection_queue(core: &Core, collection: &ActiveCollection, extras: &[String]) {
-    core.clear_queue();
-    for id in collection.cycle_order.iter().skip(1) {
-        core.enqueue(id.clone());
-    }
-    for id in extras {
-        core.enqueue(id.clone());
-    }
-}
-
-fn shuffle_queue(core: &Core) -> bool {
-    let mut ids = core.q_ids();
-    if ids.len() < 2 {
-        return false;
-    }
-    ids.shuffle(&mut rand::thread_rng());
-    core.set_queue(ids);
-    true
-}
-
-fn non_collection_queue_ids(core: &Core, collection: &ActiveCollection) -> Vec<String> {
-    let collection_ids = collection
-        .all_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    core.q_ids()
-        .into_iter()
-        .filter(|id| !collection_ids.contains(id.as_str()))
-        .collect()
 }
 
 struct VisualizerSource<S> {
@@ -1816,23 +1657,6 @@ fn maybe_seed_autoplay_queue(
     });
 }
 
-fn playback_completion_confirmed(
-    sink_empty: bool,
-    current_pos: u64,
-    current_duration: u64,
-    empty_since: &mut Option<Instant>,
-    now: Instant,
-) -> bool {
-    if !sink_empty {
-        *empty_since = None;
-        return false;
-    }
-
-    let first_empty_at = *empty_since.get_or_insert(now);
-    let near_track_end = current_duration > 0 && current_pos.saturating_add(1) >= current_duration;
-    near_track_end || now.duration_since(first_empty_at) >= PLAYBACK_FINISH_DEBOUNCE
-}
-
 fn has_restore_target(
     current_track_id: &Option<String>,
     current_file_path: &Option<String>,
@@ -1845,32 +1669,6 @@ fn restore_target_is_remote(core: &Core, current_track_id: &Option<String>) -> b
         .as_deref()
         .and_then(|id| core.track(id))
         .is_some_and(|track| track.is_sc())
-}
-
-fn output_recovery_needed(
-    has_stream_handle: bool,
-    current_device_name: Option<&str>,
-    available_devices: &[String],
-    device_missing_since: &mut Option<Instant>,
-    now: Instant,
-) -> bool {
-    if !has_stream_handle || current_device_name.is_none() {
-        *device_missing_since = None;
-        return true;
-    }
-
-    let current_device_name = current_device_name.unwrap();
-    let current_device_available = available_devices
-        .iter()
-        .any(|device| device == current_device_name);
-
-    if current_device_available {
-        *device_missing_since = None;
-        return false;
-    }
-
-    let first_missing_at = *device_missing_since.get_or_insert(now);
-    now.duration_since(first_missing_at) >= OUTPUT_DEVICE_MISSING_GRACE
 }
 
 pub fn start_audio_thread(
@@ -3036,85 +2834,5 @@ pub fn start_audio_thread(
         volume_rx,
         visualizer_rx,
         msg_rx,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        output_recovery_needed, playback_completion_confirmed, OUTPUT_DEVICE_MISSING_GRACE,
-        PLAYBACK_FINISH_DEBOUNCE,
-    };
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn playback_completion_waits_for_debounce_when_not_near_track_end() {
-        let now = Instant::now();
-        let mut empty_since = None;
-
-        assert!(!playback_completion_confirmed(
-            true,
-            12,
-            120,
-            &mut empty_since,
-            now,
-        ));
-        assert!(!playback_completion_confirmed(
-            true,
-            12,
-            120,
-            &mut empty_since,
-            now + PLAYBACK_FINISH_DEBOUNCE - Duration::from_millis(1),
-        ));
-        assert!(playback_completion_confirmed(
-            true,
-            12,
-            120,
-            &mut empty_since,
-            now + PLAYBACK_FINISH_DEBOUNCE,
-        ));
-    }
-
-    #[test]
-    fn playback_completion_finishes_immediately_near_known_end() {
-        let now = Instant::now();
-        let mut empty_since = None;
-
-        assert!(playback_completion_confirmed(
-            true,
-            119,
-            120,
-            &mut empty_since,
-            now,
-        ));
-    }
-
-    #[test]
-    fn output_recovery_waits_for_sustained_device_loss() {
-        let now = Instant::now();
-        let mut missing_since = None;
-        let devices = vec!["Speakers".to_string()];
-
-        assert!(!output_recovery_needed(
-            true,
-            Some("Headphones"),
-            &devices,
-            &mut missing_since,
-            now,
-        ));
-        assert!(!output_recovery_needed(
-            true,
-            Some("Headphones"),
-            &devices,
-            &mut missing_since,
-            now + OUTPUT_DEVICE_MISSING_GRACE - Duration::from_millis(1),
-        ));
-        assert!(output_recovery_needed(
-            true,
-            Some("Headphones"),
-            &devices,
-            &mut missing_since,
-            now + OUTPUT_DEVICE_MISSING_GRACE,
-        ));
     }
 }
