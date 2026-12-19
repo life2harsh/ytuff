@@ -172,6 +172,11 @@ impl App {
         let mut fld_st = ListState::default();
         fld_st.select(Some(0));
 
+        let initial_msg = keybindings
+            .warnings()
+            .first()
+            .map(|w| (w.clone(), Instant::now()));
+
         Self {
             md: if core.sc_on() { Mode::Sc } else { Mode::Local },
             core,
@@ -207,7 +212,7 @@ impl App {
             sc_busy: false,
             sc_info: ScState::default(),
             fld: None,
-            msg: None,
+            msg: initial_msg,
             buffering_started: None,
             playback_error: None,
             show_buffering_status,
@@ -2603,12 +2608,45 @@ fn build_help_lines(keybindings: &Keybindings, two_columns: bool) -> Vec<Line<'s
     lines
 }
 
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    let max_w = width as usize;
+    if max_w == 0 {
+        return lines.len();
+    }
+    lines
+        .iter()
+        .map(|line| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return 1;
+            }
+            let mut rows = 1usize;
+            let mut col = 0usize;
+            for word in text.split_whitespace() {
+                let w = word.chars().count();
+                if col == 0 {
+                    rows += w.saturating_sub(1) / max_w;
+                    col = ((w - 1) % max_w) + 1;
+                } else if col + 1 + w <= max_w {
+                    col += 1 + w;
+                } else {
+                    rows += 1 + w.saturating_sub(1) / max_w;
+                    col = ((w - 1) % max_w) + 1;
+                }
+            }
+            rows
+        })
+        .sum()
+}
+
 fn draw_help(f: &mut Frame, app: &App, area: Rect) {
     let box_a = centered(area, 82, 86);
     let two_columns = box_a.width >= 96;
     let lines = build_help_lines(&app.keybindings, two_columns);
+    let inner_w = box_a.width.saturating_sub(2);
     let inner_h = box_a.height.saturating_sub(2) as usize;
-    let max_scroll = lines.len().saturating_sub(inner_h) as u16;
+    let max_scroll = wrapped_line_count(&lines, inner_w).saturating_sub(inner_h) as u16;
     let scroll = app.help_scroll.min(max_scroll);
     let title = if max_scroll > 0 {
         " Help (Up/Down scroll) "
@@ -3006,7 +3044,8 @@ fn centered(r: Rect, px: u16, py: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::{
-        buffering_elapsed_label, buffering_spinner, build_help_lines, is_playback_error, trim,
+        buffering_elapsed_label, buffering_spinner, build_help_lines, draw_help, is_playback_error,
+        trim,
         App, NormalActionOutcome, ScSrv,
     };
     use crate::appdata::{Action, AppConfig, AppPaths, KeyBind, Keybindings};
@@ -3081,10 +3120,9 @@ mod tests {
         let keybindings = Keybindings::from_overrides(overrides).unwrap();
 
         let (mut app, pb_rx) = test_app(keybindings.clone());
-        let cfg = Arc::new(Mutex::new(AppConfig {
-            keybindings,
-            ..AppConfig::default()
-        }));
+        let mut base_cfg = AppConfig::default();
+        base_cfg.keybindings = keybindings;
+        let cfg = Arc::new(Mutex::new(base_cfg));
         let paths = AppPaths::discover();
 
         let outcome_n = app.dispatch_normal_key(&KeyEvent::from(KeyCode::Char('n')), &cfg, &paths);
@@ -3139,5 +3177,31 @@ mod tests {
                 "expected remapped key 'w' in login line: {login_line:?}"
             );
         }
+    }
+
+    #[test]
+    fn help_overlay_scrolls_to_bottom_at_80_columns() {
+        let (mut app, _rx) = test_app(Keybindings::default());
+        app.show_help = true;
+        app.help_scroll = u16::MAX;
+
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_help(f, &app, f.area()))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(
+            text.contains("minimizes to tray"),
+            "expected bottom help line to be visible when scrolled at 80 cols:\n{text}"
+        );
     }
 }

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde::de::{self, MapAccess, Visitor};
+use serde::de::{self, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -458,9 +458,22 @@ impl KeyBind {
     }
 
     pub fn matches(&self, key: &KeyEvent) -> bool {
+        self.matches_with_altgr(key, true)
+    }
+
+    fn matches_exact(&self, key: &KeyEvent) -> bool {
+        self.matches_with_altgr(key, false)
+    }
+
+    fn matches_with_altgr(&self, key: &KeyEvent, allow_altgr: bool) -> bool {
         let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let has_alt = key.modifiers.contains(KeyModifiers::ALT);
-        if self.ctrl != has_ctrl || self.alt != has_alt {
+        let altgr_char = allow_altgr
+            && !self.ctrl
+            && !self.alt
+            && has_alt
+            && matches!(key.code, KeyCode::Char(c) if !c.is_ascii_alphanumeric());
+        if !altgr_char && (self.ctrl != has_ctrl || self.alt != has_alt) {
             return false;
         }
         match (self.code, key.code) {
@@ -581,6 +594,8 @@ impl<'de> Deserialize<'de> for KeyBindingSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keybindings {
     bindings: BTreeMap<Action, Vec<KeyBind>>,
+    overrides: BTreeMap<Action, Vec<KeyBind>>,
+    warnings: Vec<String>,
 }
 
 impl Default for Keybindings {
@@ -597,11 +612,24 @@ impl Default for Keybindings {
                 .collect::<Vec<_>>();
             bindings.insert(action, keys);
         }
-        Self { bindings }
+        Self {
+            bindings,
+            overrides: BTreeMap::new(),
+            warnings: Vec::new(),
+        }
     }
 }
 
 impl Keybindings {
+    pub fn is_default(&self) -> bool {
+        self.overrides.is_empty()
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    #[cfg(test)]
     pub fn from_overrides(
         overrides: BTreeMap<Action, Vec<KeyBind>>,
     ) -> std::result::Result<Self, String> {
@@ -613,12 +641,82 @@ impl Keybindings {
                     deduped.push(key);
                 }
             }
-            keymap.bindings.insert(action, deduped);
+            keymap.bindings.insert(action, deduped.clone());
+            keymap.overrides.insert(action, deduped);
         }
         keymap.validate()?;
         Ok(keymap)
     }
 
+    fn from_overrides_lenient(
+        raw_overrides: Vec<(Action, Vec<KeyBind>)>,
+        mut warnings: Vec<String>,
+    ) -> Self {
+        let mut keymap = Self::default();
+        let mut applied_overrides = BTreeMap::new();
+
+        for (action, keys) in raw_overrides {
+            let mut deduped = Vec::new();
+            for key in keys {
+                if !deduped.contains(&key) {
+                    deduped.push(key);
+                }
+            }
+            applied_overrides.insert(action, deduped);
+        }
+
+        // Apply overrides one by one, skipping any that conflict with an existing binding.
+        let mut resolved = Self::default().bindings;
+        for (&action, keys) in &applied_overrides {
+            resolved.insert(action, keys.clone());
+        }
+
+        let mut seen: HashMap<KeyBind, Action> = HashMap::new();
+        // Check defaults of non-overridden actions first, then overridden actions.
+        for &action in Action::ALL {
+            if applied_overrides.contains_key(&action) {
+                continue;
+            }
+            if let Some(keys) = resolved.get(&action) {
+                for key in keys {
+                    seen.insert(*key, action);
+                }
+            }
+        }
+        for (action, keys) in applied_overrides {
+            let mut conflict = None;
+            for key in &keys {
+                if let Some(&existing) = seen.get(key) {
+                    conflict = Some(format!(
+                        "keybinding conflict for '{}': '{}' is already assigned to '{}'; using default",
+                        action.config_name(),
+                        key,
+                        existing.config_name()
+                    ));
+                    break;
+                }
+            }
+            if let Some(msg) = conflict {
+                warnings.push(msg);
+                resolved.insert(
+                    action,
+                    keymap.bindings.get(&action).cloned().unwrap_or_default(),
+                );
+            } else {
+                for key in &keys {
+                    seen.insert(*key, action);
+                }
+                resolved.insert(action, keys.clone());
+                keymap.overrides.insert(action, keys);
+            }
+        }
+
+        keymap.bindings = resolved;
+        keymap.warnings = warnings;
+        keymap
+    }
+
+    #[cfg(test)]
     pub fn validate(&self) -> std::result::Result<(), String> {
         let mut seen: HashMap<KeyBind, Action> = HashMap::new();
         for &action in Action::ALL {
@@ -646,6 +744,11 @@ impl Keybindings {
     }
 
     pub fn action_for_key(&self, key: &KeyEvent) -> Option<Action> {
+        for &action in Action::ALL {
+            if self.keys(action).iter().any(|kb| kb.matches_exact(key)) {
+                return Some(action);
+            }
+        }
         for &action in Action::ALL {
             if self.keys(action).iter().any(|kb| kb.matches(key)) {
                 return Some(action);
@@ -679,9 +782,9 @@ impl Serialize for Keybindings {
     where
         S: serde::Serializer,
     {
-        let mut map = serializer.serialize_map(Some(Action::ALL.len()))?;
-        for &action in Action::ALL {
-            let spec = KeyBindingSpec(self.keys(action).to_vec());
+        let mut map = serializer.serialize_map(Some(self.overrides.len()))?;
+        for (&action, keys) in &self.overrides {
+            let spec = KeyBindingSpec(keys.clone());
             map.serialize_entry(action.config_name(), &spec)?;
         }
         map.end()
@@ -693,42 +796,37 @@ impl<'de> Deserialize<'de> for Keybindings {
     where
         D: serde::Deserializer<'de>,
     {
-        struct KeybindingsVisitor;
-
-        impl<'de> Visitor<'de> for KeybindingsVisitor {
-            type Value = Keybindings;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a map of action names to keybindings, or null")
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Keybindings::default())
-            }
-
-            fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(Keybindings::default())
-            }
-
-            fn visit_map<M>(self, mut access: M) -> std::result::Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut overrides = BTreeMap::new();
-                while let Some((action, spec)) = access.next_entry::<Action, KeyBindingSpec>()? {
-                    overrides.insert(action, spec.0);
+        match serde_json::Value::deserialize(deserializer) {
+            Ok(serde_json::Value::Null) => Ok(Keybindings::default()),
+            Ok(serde_json::Value::Object(map)) => {
+                let mut raw_overrides = Vec::new();
+                let mut warnings = Vec::new();
+                for (raw_action, raw_value) in map {
+                    let Some(&action) = Action::ALL
+                        .iter()
+                        .find(|a| a.config_name() == raw_action)
+                    else {
+                        warnings.push(format!(
+                            "unknown keybinding action '{raw_action}' ignored"
+                        ));
+                        continue;
+                    };
+                    match serde_json::from_value::<KeyBindingSpec>(raw_value) {
+                        Ok(spec) => raw_overrides.push((action, spec.0)),
+                        Err(err) => warnings.push(format!(
+                            "invalid keybinding for '{raw_action}': {err}; using default"
+                        )),
+                    }
                 }
-                Keybindings::from_overrides(overrides).map_err(de::Error::custom)
+                Ok(Keybindings::from_overrides_lenient(raw_overrides, warnings))
+            }
+            Ok(_) | Err(_) => {
+                let mut kb = Keybindings::default();
+                kb.warnings
+                    .push("invalid 'keybindings' section; using defaults".to_string());
+                Ok(kb)
             }
         }
-
-        deserializer.deserialize_any(KeybindingsVisitor)
     }
 }
 
@@ -747,8 +845,10 @@ pub struct AppConfig {
     pub start_background_on_boot: bool,
     #[serde(default = "default_true")]
     pub show_buffering_status: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Keybindings::is_default")]
     pub keybindings: Keybindings,
+    #[serde(skip)]
+    loaded_keybindings: Option<Keybindings>,
 }
 
 fn default_true() -> bool {
@@ -771,6 +871,7 @@ impl Default for AppConfig {
             start_background_on_boot: false,
             show_buffering_status: true,
             keybindings: Keybindings::default(),
+            loaded_keybindings: None,
         }
     }
 }
@@ -779,20 +880,39 @@ impl AppConfig {
     pub fn load(paths: &AppPaths) -> Result<Self> {
         paths.ensure()?;
         if !paths.config_file.exists() {
-            let cfg = Self::default();
+            let mut cfg = Self::default();
             cfg.save(paths)?;
+            cfg.loaded_keybindings = Some(cfg.keybindings.clone());
             return Ok(cfg);
         }
         let txt = fs::read_to_string(&paths.config_file)
             .with_context(|| format!("Could not read {}", paths.config_file.display()))?;
-        let cfg = serde_json::from_str(&txt)
+        let mut cfg: Self = serde_json::from_str(&txt)
             .with_context(|| format!("Could not parse {}", paths.config_file.display()))?;
+        cfg.loaded_keybindings = Some(cfg.keybindings.clone());
         Ok(cfg)
     }
 
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
         paths.ensure()?;
-        fs::write(&paths.config_file, serde_json::to_vec_pretty(self)?)
+        let mut out = serde_json::to_value(self)?;
+        if self.loaded_keybindings.as_ref() == Some(&self.keybindings) && paths.config_file.exists()
+        {
+            if let Ok(disk_txt) = fs::read_to_string(&paths.config_file) {
+                if let Ok(serde_json::Value::Object(disk_map)) =
+                    serde_json::from_str::<serde_json::Value>(&disk_txt)
+                {
+                    if let Some(out_map) = out.as_object_mut() {
+                        if let Some(disk_kb) = disk_map.get("keybindings") {
+                            out_map.insert("keybindings".to_string(), disk_kb.clone());
+                        } else {
+                            out_map.remove("keybindings");
+                        }
+                    }
+                }
+            }
+        }
+        fs::write(&paths.config_file, serde_json::to_vec_pretty(&out)?)
             .with_context(|| format!("Could not write {}", paths.config_file.display()))
     }
 
@@ -1398,26 +1518,17 @@ mod tests {
 
     #[test]
     fn duplicate_key_across_actions_is_rejected_with_clear_error() {
-        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
-        value["keybindings"] = serde_json::json!({
-            "next_track": "l"
-        });
-
-        let err = serde_json::from_value::<AppConfig>(value)
-            .unwrap_err()
-            .to_string();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(Action::NextTrack, vec![KeyBind::parse("l").unwrap()]);
+        let err = Keybindings::from_overrides(overrides).unwrap_err();
         assert!(err.contains("conflict"), "unexpected error: {err}");
         assert!(err.contains("next_track"), "unexpected error: {err}");
         assert!(err.contains("youtube_login"), "unexpected error: {err}");
 
-        let mut explicit = serde_json::to_value(AppConfig::default()).unwrap();
-        explicit["keybindings"] = serde_json::json!({
-            "next_track": "x",
-            "prev_track": "x"
-        });
-        let err = serde_json::from_value::<AppConfig>(explicit)
-            .unwrap_err()
-            .to_string();
+        let mut explicit = BTreeMap::new();
+        explicit.insert(Action::NextTrack, vec![KeyBind::parse("x").unwrap()]);
+        explicit.insert(Action::PrevTrack, vec![KeyBind::parse("x").unwrap()]);
+        let err = Keybindings::from_overrides(explicit).unwrap_err();
         assert!(err.contains("conflict"), "unexpected error: {err}");
         assert!(err.contains("'x'"), "unexpected error: {err}");
         assert!(err.contains("next_track"), "unexpected error: {err}");
@@ -1425,15 +1536,120 @@ mod tests {
     }
 
     #[test]
-    fn invalid_key_string_is_rejected() {
+    fn bad_or_outdated_keybindings_do_not_block_config_load() {
         let mut value = serde_json::to_value(AppConfig::default()).unwrap();
         value["keybindings"] = serde_json::json!({
-            "next_track": "not_a_real_key"
+            "removed_legacy_action": "x",
+            "prev_track": "not_a_real_key",
+            "next_track": "l",
+            "volume_down": "_"
         });
-        let err = serde_json::from_value::<AppConfig>(value)
-            .unwrap_err()
-            .to_string();
+
+        let cfg = serde_json::from_value::<AppConfig>(value).unwrap();
+        assert!(!cfg.keybindings.warnings().is_empty());
+        // Valid non-conflicting override still applies:
+        assert_eq!(
+            cfg.keybindings.keys(Action::VolumeDown),
+            &[KeyBind::parse("_").unwrap()]
+        );
+        // Invalid / conflicting / unknown entries fall back to defaults:
+        assert_eq!(
+            cfg.keybindings.keys(Action::PrevTrack),
+            &[KeyBind::parse("p").unwrap()]
+        );
+        assert_eq!(
+            cfg.keybindings.keys(Action::NextTrack),
+            &[KeyBind::parse("n").unwrap()]
+        );
+    }
+
+    #[test]
+    fn invalid_key_string_is_rejected_by_parser() {
+        let err = KeyBind::parse("not_a_real_key").unwrap_err();
         assert!(err.contains("unknown key binding"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn save_only_writes_overrides_and_preserves_live_disk_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytuff_cfg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            playlists_file: dir.join("playlists.json"),
+            lyrics_dir: dir.join("lyrics"),
+            downloads_dir: dir.join("downloads"),
+        };
+
+        // 1. Default config does not freeze default keybindings on disk.
+        let mut cfg = AppConfig::load(&paths).unwrap();
+        let disk_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.config_file).unwrap()).unwrap();
+        assert!(disk_json.get("keybindings").is_none());
+
+        // 2. Saving with one override only writes that override, leaving other actions omitted.
+        let mut overrides = BTreeMap::new();
+        overrides.insert(Action::VolumeDown, vec![KeyBind::parse("_").unwrap()]);
+        cfg.keybindings = Keybindings::from_overrides(overrides).unwrap();
+        cfg.save(&paths).unwrap();
+        let disk_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.config_file).unwrap()).unwrap();
+        let kb_map = disk_json["keybindings"].as_object().unwrap();
+        assert_eq!(kb_map.len(), 1);
+        assert_eq!(kb_map["volume_down"], serde_json::json!("_"));
+
+        // 3. Reload, simulate live user edit on disk, then save another setting -> disk edit survives.
+        let mut loaded = AppConfig::load(&paths).unwrap();
+        let mut edited = disk_json.clone();
+        edited["keybindings"] = serde_json::json!({ "volume_down": "v" });
+        fs::write(&paths.config_file, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+
+        loaded.show_buffering_status = false;
+        loaded.save(&paths).unwrap();
+
+        let after_save: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.config_file).unwrap()).unwrap();
+        assert_eq!(after_save["show_buffering_status"], serde_json::json!(false));
+        assert_eq!(
+            after_save["keybindings"],
+            serde_json::json!({ "volume_down": "v" })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn altgr_default_punctuation_keys_match() {
+        let km = Keybindings::default();
+        for mods in [
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyModifiers::ALT,
+        ] {
+            assert_eq!(
+                km.action_for_key(&KeyEvent::new(KeyCode::Char('/'), mods)),
+                Some(Action::Search)
+            );
+            assert_eq!(
+                km.action_for_key(&KeyEvent::new(KeyCode::Char('?'), mods)),
+                Some(Action::Help)
+            );
+            assert_eq!(
+                km.action_for_key(&KeyEvent::new(KeyCode::Char('+'), mods)),
+                Some(Action::VolumeUp)
+            );
+            assert_eq!(
+                km.action_for_key(&KeyEvent::new(KeyCode::Char('='), mods)),
+                Some(Action::VolumeUp)
+            );
+        }
     }
 
     #[test]
