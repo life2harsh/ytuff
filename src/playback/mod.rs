@@ -1543,39 +1543,73 @@ struct AudioDriver {
 }
 
 impl AudioDriver {
+    fn next_poll_timeout(&self, now: Instant) -> Option<Duration> {
+        const DEVICE_CHECK_INTERVAL: Duration = Duration::from_millis(750);
+        const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+        let playing = self.sink.is_some() && !self.state.is_paused;
+        if !playing && !self.state.waiting_for_output_recovery {
+            return None;
+        }
+        let device_wait = DEVICE_CHECK_INTERVAL
+            .saturating_sub(now.saturating_duration_since(self.last_device_check));
+        if playing {
+            Some(device_wait.min(ACTIVE_POLL_INTERVAL))
+        } else {
+            Some(device_wait)
+        }
+    }
+
     fn run(mut self, rx: Receiver<PlaybackCommand>) {
         self.autoplay_tx.send(self.state.autoplay).ok();
         self.repeat_tx.send(self.state.repeat_mode).ok();
         self.shuffle_tx.send(self.state.shuffle_enabled).ok();
         self.volume_tx.send(self.volume).ok();
+        self.sync_status(Instant::now());
 
         loop {
             let now = Instant::now();
-            self.sync_status(now);
+            let cmd = match self.next_poll_timeout(now) {
+                None => match rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => break,
+                },
+                Some(wait) => match rx.recv_timeout(wait) {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+            };
 
+            if let Some(cmd) = cmd {
+                if self.handle_command(cmd, Instant::now()) {
+                    break;
+                }
+                self.sync_status(Instant::now());
+                continue;
+            }
+
+            let tick_now = Instant::now();
             let sink_empty = self
                 .sink
                 .as_ref()
                 .is_some_and(|s| !s.is_paused() && s.empty());
-            let available_devices = if self.last_device_check.elapsed() >= Duration::from_millis(750)
+            let available_devices = if tick_now.saturating_duration_since(self.last_device_check)
+                >= Duration::from_millis(750)
             {
-                self.last_device_check = now;
+                self.last_device_check = tick_now;
                 Some(list_output_device_names(&self.host))
             } else {
                 None
             };
             self.dispatch(Event::Tick {
-                now,
+                now: tick_now,
                 sink_empty,
                 available_devices,
             });
-
-            if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(50)) {
-                if self.handle_command(cmd, Instant::now()) {
-                    break;
-                }
-            }
+            self.sync_status(Instant::now());
         }
+        self.apply_effect(Effect::ClearDiscord);
     }
 
     fn sync_status(&mut self, now: Instant) {
@@ -1946,7 +1980,19 @@ impl AudioDriver {
             }
             PlaybackCommand::PlayFile(path) => self.handle_play_file(path),
             PlaybackCommand::Pause => self.dispatch(Event::Pause(now)),
-            PlaybackCommand::Resume => self.dispatch(Event::Resume(now)),
+            PlaybackCommand::Resume | PlaybackCommand::TogglePause
+                if self.state.is_paused =>
+            {
+                if let Some(name) = self.state.current_device_name.clone() {
+                    if !list_output_device_names(&self.host).contains(&name) {
+                        let (pos, _) = self.state.begin_output_rebuild(now, &self.core);
+                        self.rebuild_output(None, true, Some(name), pos, true);
+                        return false;
+                    }
+                }
+                self.dispatch(Event::Resume(now));
+            }
+            PlaybackCommand::Resume => {}
             PlaybackCommand::TogglePause => self.dispatch(Event::TogglePause(now)),
             PlaybackCommand::Stop => self.dispatch(Event::Stop),
             PlaybackCommand::Enqueue(id) => self.core.enqueue(id),
@@ -2005,10 +2051,7 @@ impl AudioDriver {
                     });
                 }
             }
-            PlaybackCommand::Quit => {
-                self.apply_effect(Effect::ClearDiscord);
-                return true;
-            }
+            PlaybackCommand::Quit => return true,
         }
         false
     }
