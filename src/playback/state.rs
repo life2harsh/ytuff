@@ -1,0 +1,1183 @@
+use crate::core::Core;
+use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+pub(crate) const AUTOPLAY_REFILL_THRESHOLD: usize = 4;
+pub(crate) const PLAYBACK_FINISH_DEBOUNCE: Duration = Duration::from_millis(500);
+pub(crate) const OUTPUT_DEVICE_MISSING_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionKind {
+    Playlist,
+    Album,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub(crate) fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "repeat off",
+            Self::All => "repeat all",
+            Self::One => "repeat one",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveCollection {
+    all_ids: Vec<String>,
+    kind: CollectionKind,
+    cycle_scope: Vec<String>,
+    cycle_order: Vec<String>,
+}
+
+impl ActiveCollection {
+    pub(crate) fn new(
+        ids: Vec<String>,
+        start_index: usize,
+        kind: CollectionKind,
+        shuffle: bool,
+    ) -> Option<Self> {
+        if ids.is_empty() || start_index >= ids.len() {
+            return None;
+        }
+        let cycle_scope = ids[start_index..].to_vec();
+        let cycle_order = collection_order_from_scope(&cycle_scope, shuffle);
+        Some(Self {
+            all_ids: ids,
+            kind,
+            cycle_scope,
+            cycle_order,
+        })
+    }
+
+    pub(crate) fn is_playlist(&self) -> bool {
+        self.kind == CollectionKind::Playlist
+    }
+
+    pub(crate) fn current_id(&self) -> Option<&str> {
+        self.cycle_order.first().map(String::as_str)
+    }
+
+    pub(crate) fn set_current(&mut self, current_id: &str) -> bool {
+        let Some(pos) = self.cycle_order.iter().position(|c| c == current_id) else {
+            return false;
+        };
+        if pos > 0 {
+            self.cycle_order = self.cycle_order[pos..].to_vec();
+        }
+        if self.cycle_scope.first().map(String::as_str) != Some(current_id) {
+            let mut next = vec![current_id.to_string()];
+            next.extend(
+                self.cycle_scope
+                    .iter()
+                    .skip(1)
+                    .filter(|c| c.as_str() != current_id)
+                    .cloned(),
+            );
+            self.cycle_scope = next;
+        }
+        true
+    }
+
+    pub(crate) fn rebuild_order(&mut self, shuffle: bool) {
+        self.cycle_order = collection_order_from_scope(&self.cycle_scope, shuffle);
+    }
+
+    pub(crate) fn restart_cycle(&mut self, shuffle: bool) {
+        self.cycle_scope = self.all_ids.clone();
+        self.rebuild_order(shuffle);
+    }
+}
+
+fn collection_order_from_scope(scope: &[String], shuffle: bool) -> Vec<String> {
+    let Some((current, rest)) = scope.split_first() else {
+        return Vec::new();
+    };
+    let mut order = vec![current.clone()];
+    let mut remaining = rest.to_vec();
+    if shuffle && remaining.len() > 1 {
+        remaining.shuffle(&mut rand::thread_rng());
+    }
+    order.extend(remaining);
+    order
+}
+
+fn sync_collection_queue(core: &Core, collection: &ActiveCollection, extras: &[String]) {
+    let mut queue: Vec<String> = collection.cycle_order.iter().skip(1).cloned().collect();
+    queue.extend(extras.iter().cloned());
+    core.set_queue(queue);
+}
+
+fn shuffle_queue(core: &Core) -> bool {
+    let mut ids = core.q_ids();
+    if ids.len() < 2 {
+        return false;
+    }
+    ids.shuffle(&mut rand::thread_rng());
+    core.set_queue(ids);
+    true
+}
+
+fn non_collection_queue_ids(core: &Core, collection: &ActiveCollection) -> Vec<String> {
+    let collection_ids: HashSet<&str> = collection.all_ids.iter().map(String::as_str).collect();
+    core.q_ids()
+        .into_iter()
+        .filter(|id| !collection_ids.contains(id.as_str()))
+        .collect()
+}
+
+pub(crate) fn playback_completion_confirmed(
+    sink_empty: bool,
+    current_pos: u64,
+    current_duration: u64,
+    empty_since: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !sink_empty {
+        *empty_since = None;
+        return false;
+    }
+    let first_empty_at = *empty_since.get_or_insert(now);
+    let near_track_end = current_duration > 0 && current_pos.saturating_add(1) >= current_duration;
+    near_track_end || now.duration_since(first_empty_at) >= PLAYBACK_FINISH_DEBOUNCE
+}
+
+pub(crate) fn output_recovery_needed(
+    has_stream_handle: bool,
+    current_device_name: Option<&str>,
+    available_devices: &[String],
+    device_missing_since: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    let Some(name) = current_device_name.filter(|_| has_stream_handle) else {
+        *device_missing_since = None;
+        return true;
+    };
+    if available_devices.iter().any(|device| device == name) {
+        *device_missing_since = None;
+        return false;
+    }
+    let first_missing_at = *device_missing_since.get_or_insert(now);
+    now.duration_since(first_missing_at) >= OUTPUT_DEVICE_MISSING_GRACE
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAdvance {
+    Next,
+    TrackFinished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackStartMode {
+    Direct,
+    ClearQueue,
+    InQueue,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Event {
+    PlayTrack(String, TrackStartMode),
+    PlayCollection(Vec<String>, usize, CollectionKind),
+    Prepared { id: String, offset: u64, paused: bool, preserve_on_error: bool, result: Result<u64, String>, now: Instant },
+    Pause(Instant),
+    Resume(Instant),
+    TogglePause(Instant),
+    Stop,
+    ClearQueue,
+    Next,
+    Prev(Instant),
+    ToggleAutoplay,
+    SetAutoplay(bool),
+    ToggleRepeat,
+    ToggleShuffle,
+    Tick { now: Instant, sink_empty: bool, available_devices: Option<Vec<String>> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Prepare { id: String, offset: u64, paused: bool, preserve_on_error: bool },
+    PlaySink,
+    PauseSink,
+    DropSink,
+    RestoreSink(u64),
+    RestartInPlace(String),
+    SeedAutoplay { seed_id: String, sync: bool },
+    PrefetchNext,
+    RecoverOutput { previous_device: Option<String>, saved_pos: u64, was_playing: bool },
+    RetryOutputRestore,
+    UpdateDiscord(String),
+    ClearDiscord,
+    NotifyAutoplay(bool),
+    NotifyRepeat(RepeatMode),
+    NotifyShuffle(bool),
+    Message(String),
+}
+
+pub(crate) struct PlayerState {
+    pub(crate) active_collection: Option<ActiveCollection>,
+    pub(crate) queue_before_shuffle: Option<Vec<String>>,
+    pub(crate) current_file_path: Option<String>,
+    pub(crate) current_duration: u64,
+    pub(crate) elapsed_before_pause: u64,
+    pub(crate) playback_start: Option<Instant>,
+    pub(crate) is_paused: bool,
+    pub(crate) last_finished_track_id: Option<String>,
+    pub(crate) preparing_track_id: Option<String>,
+    pub(crate) has_sink: bool,
+    pub(crate) has_stream_handle: bool,
+    pub(crate) current_device_name: Option<String>,
+    pub(crate) waiting_for_output_recovery: bool,
+    pub(crate) empty_sink_since: Option<Instant>,
+    pub(crate) missing_device_since: Option<Instant>,
+    pub(crate) autoplay: bool,
+    pub(crate) repeat_mode: RepeatMode,
+    pub(crate) shuffle_enabled: bool,
+    pending_advance: Option<PendingAdvance>,
+}
+
+impl PlayerState {
+    pub(crate) fn new(
+        autoplay: bool,
+        has_stream_handle: bool,
+        current_device_name: Option<String>,
+    ) -> Self {
+        Self {
+            active_collection: None,
+            queue_before_shuffle: None,
+            current_file_path: None,
+            current_duration: 0,
+            elapsed_before_pause: 0,
+            playback_start: None,
+            is_paused: false,
+            last_finished_track_id: None,
+            preparing_track_id: None,
+            has_sink: false,
+            has_stream_handle,
+            current_device_name,
+            waiting_for_output_recovery: !has_stream_handle,
+            empty_sink_since: None,
+            missing_device_since: None,
+            autoplay,
+            repeat_mode: RepeatMode::Off,
+            shuffle_enabled: false,
+            pending_advance: None,
+        }
+    }
+
+    pub(crate) fn position_at(&self, now: Instant) -> u64 {
+        let pos = if self.has_sink && !self.is_paused {
+            self.playback_start
+                .map_or(self.elapsed_before_pause, |start| {
+                    self.elapsed_before_pause + now.saturating_duration_since(start).as_secs()
+                })
+        } else {
+            self.elapsed_before_pause
+        };
+        if self.current_duration > 0 {
+            pos.min(self.current_duration)
+        } else {
+            pos
+        }
+    }
+
+    pub(crate) fn has_restore_target(&self, core: &Core) -> bool {
+        core.cur_id().is_some() || self.current_file_path.is_some()
+    }
+
+    pub(crate) fn apply(&mut self, event: Event, core: &Core) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        match event {
+            Event::PlayTrack(id, mode) => self.handle_play_track(id, mode, core, &mut effects),
+            Event::PlayCollection(ids, start, kind) => {
+                self.handle_play_collection(ids, start, kind, core, &mut effects)
+            }
+            Event::Prepared {
+                id,
+                offset,
+                paused,
+                preserve_on_error,
+                result,
+                now,
+            } => self.handle_prepared(
+                id, offset, paused, preserve_on_error, result, now, core, &mut effects,
+            ),
+            Event::Pause(now) => self.handle_pause(now, core, &mut effects),
+            Event::Resume(now) => self.handle_resume(now, core, &mut effects),
+            Event::TogglePause(now) => {
+                if self.is_paused {
+                    self.handle_resume(now, core, &mut effects);
+                } else {
+                    self.handle_pause(now, core, &mut effects);
+                }
+            }
+            Event::Stop => self.handle_stop(core, &mut effects),
+            Event::ClearQueue => {
+                core.clear_queue();
+                self.queue_before_shuffle = None;
+                if self.active_collection.is_none() {
+                    self.disable_shuffle(&mut effects);
+                }
+            }
+            Event::Next => self.handle_next(core, &mut effects),
+            Event::Prev(now) => self.handle_prev(now, core, &mut effects),
+            Event::ToggleAutoplay => {
+                self.autoplay = !self.autoplay;
+                effects.push(Effect::NotifyAutoplay(self.autoplay));
+                let state = if self.autoplay { "enabled" } else { "disabled" };
+                effects.push(Effect::Message(format!("autoplay {state}")));
+            }
+            Event::SetAutoplay(enabled) => {
+                self.autoplay = enabled;
+                effects.push(Effect::NotifyAutoplay(enabled));
+            }
+            Event::ToggleRepeat => {
+                self.repeat_mode = self.repeat_mode.cycle();
+                effects.push(Effect::NotifyRepeat(self.repeat_mode));
+                effects.push(Effect::Message(self.repeat_mode.label().to_string()));
+            }
+            Event::ToggleShuffle => self.handle_toggle_shuffle(core, &mut effects),
+            Event::Tick { now, sink_empty, available_devices } => {
+                self.handle_tick(now, sink_empty, available_devices, core, &mut effects)
+            }
+        }
+        effects
+    }
+
+    pub(crate) fn complete_advance(&mut self, core: &Core) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let Some(kind) = self.pending_advance.take() else {
+            return effects;
+        };
+        let current_id = core.cur_id();
+        let next_id = self.dequeue_or_repeat(current_id.as_deref(), core);
+        match (kind, next_id) {
+            (PendingAdvance::Next, Some(id)) => {
+                self.last_finished_track_id = None;
+                self.handle_play_track(id, TrackStartMode::InQueue, core, &mut effects);
+            }
+            (PendingAdvance::Next, None) => {
+                self.reset_playback(core, &mut effects);
+                effects.push(Effect::Message(
+                    "playback stopped (no next track)".to_string(),
+                ));
+            }
+            (PendingAdvance::TrackFinished, Some(id)) => {
+                self.last_finished_track_id = current_id;
+                self.handle_play_track(id, TrackStartMode::InQueue, core, &mut effects);
+            }
+            (PendingAdvance::TrackFinished, None) => {
+                self.last_finished_track_id = current_id;
+            }
+        }
+        effects
+    }
+
+    pub(crate) fn begin_output_rebuild(&mut self, now: Instant, core: &Core) -> (u64, bool) {
+        let saved_position = self.position_at(now);
+        let was_playing = !self.is_paused && (self.has_sink || self.has_restore_target(core));
+        self.preparing_track_id = None;
+        self.has_sink = false;
+        self.has_stream_handle = false;
+        self.current_device_name = None;
+        self.elapsed_before_pause = saved_position;
+        self.playback_start = None;
+        (saved_position, was_playing)
+    }
+
+    pub(crate) fn finish_output_rebuild(
+        &mut self,
+        device_name: String,
+        restored_duration: Option<u64>,
+        was_playing: bool,
+        still_needs_remote_restore: bool,
+        now: Instant,
+    ) {
+        self.has_stream_handle = true;
+        self.current_device_name = Some(device_name);
+        if let Some(duration) = restored_duration {
+            self.has_sink = true;
+            self.current_duration = duration;
+            self.is_paused = !was_playing;
+            self.playback_start = was_playing.then_some(now);
+            self.last_finished_track_id = None;
+        }
+        self.waiting_for_output_recovery = !self.has_sink && still_needs_remote_restore;
+    }
+
+    pub(crate) fn finish_remote_restore(&mut self, duration: u64, paused: bool, now: Instant) {
+        self.has_sink = true;
+        self.current_duration = duration;
+        self.waiting_for_output_recovery = false;
+        self.last_finished_track_id = None;
+        self.is_paused = paused;
+        self.playback_start = (!paused).then_some(now);
+    }
+
+    pub(crate) fn reset_for_file(&mut self, path: String, core: &Core) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        self.preparing_track_id = None;
+        self.has_sink = false;
+        self.current_file_path = Some(path);
+        self.current_duration = 0;
+        core.set_cur(None);
+        self.last_finished_track_id = None;
+        self.active_collection = None;
+        self.is_paused = false;
+        self.elapsed_before_pause = 0;
+        self.playback_start = None;
+        self.disable_shuffle(&mut effects);
+        effects
+    }
+
+    fn handle_play_track(
+        &mut self,
+        id: String,
+        mode: TrackStartMode,
+        core: &Core,
+        effects: &mut Vec<Effect>,
+    ) {
+        if mode == TrackStartMode::ClearQueue {
+            core.clear_queue();
+            self.active_collection = None;
+            self.queue_before_shuffle = None;
+            self.disable_shuffle(effects);
+        }
+        let Some(track) = core.track(&id) else {
+            effects.push(Effect::Message(
+                "The selected track is no longer available".to_string(),
+            ));
+            return;
+        };
+        if mode == TrackStartMode::InQueue {
+            if let Some(collection) = self.active_collection.as_mut() {
+                if !collection.set_current(&id) {
+                    self.active_collection = None;
+                }
+            }
+            if self.active_collection.is_none() {
+                self.disable_shuffle(effects);
+            }
+        } else {
+            self.active_collection = None;
+            self.disable_shuffle(effects);
+        }
+
+        self.preparing_track_id = None;
+        self.current_file_path = track.path.as_ref().map(|p| p.to_string_lossy().to_string());
+        self.current_duration = track.dur.unwrap_or(0);
+        core.set_cur(Some(id.clone()));
+        self.is_paused = false;
+        self.elapsed_before_pause = 0;
+        self.playback_start = None;
+        self.last_finished_track_id = None;
+        self.empty_sink_since = None;
+        self.has_sink = false;
+        effects.push(Effect::DropSink);
+
+        if !self.has_stream_handle {
+            effects.push(Effect::Message(
+                "No audio output available; waiting for another device".to_string(),
+            ));
+            return;
+        }
+        if track.is_sc() {
+            effects.push(Effect::Message("Buffering YouTube audio...".to_string()));
+        }
+        self.preparing_track_id = Some(id.clone());
+        effects.push(Effect::Prepare { id: id.clone(), offset: 0, paused: false, preserve_on_error: false });
+        effects.push(Effect::UpdateDiscord(id));
+    }
+
+    fn handle_play_collection(
+        &mut self,
+        ids: Vec<String>,
+        start_index: usize,
+        kind: CollectionKind,
+        core: &Core,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(active) = ActiveCollection::new(ids, start_index, kind, self.shuffle_enabled)
+        else {
+            effects.push(Effect::Message(
+                "That collection does not contain any playable tracks".to_string(),
+            ));
+            return;
+        };
+        if !active.is_playlist() {
+            self.disable_shuffle(effects);
+        }
+        let Some(track_id) = active.current_id().map(ToOwned::to_owned) else {
+            effects.push(Effect::Message(
+                "That collection does not contain any playable tracks".to_string(),
+            ));
+            return;
+        };
+        sync_collection_queue(core, &active, &[]);
+        self.active_collection = Some(active);
+        self.last_finished_track_id = None;
+        self.handle_play_track(track_id, TrackStartMode::InQueue, core, effects);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_prepared(
+        &mut self,
+        id: String,
+        offset: u64,
+        paused: bool,
+        preserve_existing_on_error: bool,
+        result: Result<u64, String>,
+        now: Instant,
+        core: &Core,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.preparing_track_id.as_deref() != Some(id.as_str()) {
+            return;
+        }
+        self.preparing_track_id = None;
+        match result {
+            Ok(duration) => {
+                self.last_finished_track_id = None;
+                self.current_duration = duration;
+                self.current_file_path = core
+                    .track(&id)
+                    .and_then(|t| t.path)
+                    .map(|p| p.to_string_lossy().to_string());
+                core.set_cur(Some(id.clone()));
+                core.add_hist(id.clone());
+                self.has_sink = true;
+                self.elapsed_before_pause = offset;
+                self.is_paused = paused;
+                self.empty_sink_since = None;
+                self.playback_start = (!paused).then_some(now);
+                effects.push(if paused {
+                    Effect::PauseSink
+                } else {
+                    Effect::PlaySink
+                });
+                effects.push(Effect::Message("Playback started".to_string()));
+                if self.autoplay
+                    && core.track(&id).is_some_and(|t| t.is_playable_remote())
+                    && core.q_ids().len() < AUTOPLAY_REFILL_THRESHOLD
+                {
+                    effects.push(Effect::SeedAutoplay {
+                        seed_id: id,
+                        sync: false,
+                    });
+                }
+                effects.push(Effect::PrefetchNext);
+            }
+            Err(err) => {
+                self.last_finished_track_id = None;
+                if !preserve_existing_on_error {
+                    self.has_sink = false;
+                    self.playback_start = None;
+                    effects.push(Effect::DropSink);
+                }
+                effects.push(Effect::Message(err));
+            }
+        }
+    }
+
+    fn handle_pause(&mut self, now: Instant, core: &Core, effects: &mut Vec<Effect>) {
+        self.preparing_track_id = None;
+        if !self.is_paused && (self.has_sink || self.has_restore_target(core)) {
+            self.elapsed_before_pause = self.position_at(now);
+            self.is_paused = true;
+            self.playback_start = None;
+            self.empty_sink_since = None;
+            if self.has_sink {
+                effects.push(Effect::PauseSink);
+            }
+        }
+    }
+
+    fn handle_resume(&mut self, now: Instant, core: &Core, effects: &mut Vec<Effect>) {
+        if !self.is_paused {
+            return;
+        }
+        let resume_pos = self.elapsed_before_pause;
+        if !self.has_stream_handle {
+            if self.has_restore_target(core) {
+                self.is_paused = false;
+                self.playback_start = None;
+                effects.push(Effect::Message(
+                    "No audio output available; waiting for another device".to_string(),
+                ));
+            }
+            return;
+        }
+        if let Some(track) = core
+            .cur_id()
+            .and_then(|id| core.track(&id))
+            .filter(|t| t.is_sc())
+        {
+            effects.push(Effect::Message(
+                "Refreshing YouTube audio stream...".to_string(),
+            ));
+            self.preparing_track_id = Some(track.id.clone());
+            effects.push(Effect::Prepare { id: track.id, offset: resume_pos, paused: false, preserve_on_error: true });
+            return;
+        }
+        if !self.has_sink {
+            effects.push(Effect::RestoreSink(resume_pos));
+            return;
+        }
+        self.is_paused = false;
+        self.playback_start = Some(now);
+        effects.push(Effect::PlaySink);
+    }
+
+    fn handle_stop(&mut self, core: &Core, effects: &mut Vec<Effect>) {
+        self.reset_playback(core, effects);
+        self.active_collection = None;
+        effects.push(Effect::ClearDiscord);
+        self.disable_shuffle(effects);
+    }
+
+    fn reset_playback(&mut self, core: &Core, effects: &mut Vec<Effect>) {
+        self.preparing_track_id = None;
+        self.has_sink = false;
+        self.current_file_path = None;
+        self.current_duration = 0;
+        core.set_cur(None);
+        self.is_paused = false;
+        self.elapsed_before_pause = 0;
+        self.playback_start = None;
+        self.last_finished_track_id = None;
+        self.empty_sink_since = None;
+        effects.push(Effect::DropSink);
+    }
+
+    fn handle_next(&mut self, core: &Core, effects: &mut Vec<Effect>) {
+        self.pending_advance = Some(PendingAdvance::Next);
+        if self.autoplay && core.q_ids().len() < AUTOPLAY_REFILL_THRESHOLD {
+            if let Some(seed_id) = core.cur_id() {
+                effects.push(Effect::SeedAutoplay {
+                    seed_id,
+                    sync: true,
+                });
+                return;
+            }
+        }
+        effects.extend(self.complete_advance(core));
+    }
+
+    fn handle_prev(&mut self, now: Instant, core: &Core, effects: &mut Vec<Effect>) {
+        let Some(current_id) = core.cur_id() else {
+            return;
+        };
+        if self.position_at(now) > 3 {
+            effects.push(Effect::RestartInPlace(current_id));
+        } else if let Some(prev_id) = core.prev_hist(Some(&current_id)) {
+            self.handle_play_track(prev_id, TrackStartMode::InQueue, core, effects);
+        }
+    }
+
+    fn handle_toggle_shuffle(&mut self, core: &Core, effects: &mut Vec<Effect>) {
+        if let Some(collection) = self.active_collection.as_mut() {
+            self.shuffle_enabled = !self.shuffle_enabled;
+            self.queue_before_shuffle = None;
+            let extras = non_collection_queue_ids(core, collection);
+            collection.rebuild_order(self.shuffle_enabled);
+            sync_collection_queue(core, collection, &extras);
+            effects.push(Effect::NotifyShuffle(self.shuffle_enabled));
+            let state = if self.shuffle_enabled { "on" } else { "off" };
+            effects.push(Effect::Message(format!("collection shuffle {state}")));
+            return;
+        }
+        if self.autoplay {
+            effects.push(Effect::Message(
+                "shuffle is disabled for autoplay queue".to_string(),
+            ));
+            return;
+        }
+        if self.shuffle_enabled {
+            if let Some(original) = self.queue_before_shuffle.take() {
+                core.set_queue(original);
+            }
+            self.disable_shuffle(effects);
+            effects.push(Effect::Message("queue shuffle off".to_string()));
+            return;
+        }
+        let original = core.q_ids();
+        if original.len() < 2 {
+            effects.push(Effect::Message(
+                "queue needs at least 2 tracks to shuffle".to_string(),
+            ));
+            return;
+        }
+        self.queue_before_shuffle = Some(original);
+        if shuffle_queue(core) {
+            self.shuffle_enabled = true;
+            effects.push(Effect::NotifyShuffle(true));
+            effects.push(Effect::Message("queue shuffle on".to_string()));
+        }
+    }
+
+    fn handle_tick(
+        &mut self,
+        now: Instant,
+        sink_empty: bool,
+        available_devices: Option<Vec<String>>,
+        core: &Core,
+        effects: &mut Vec<Effect>,
+    ) {
+        let current_pos = self.position_at(now);
+        let effective_empty = self.has_sink && !self.is_paused && sink_empty;
+        let mut playback_finished = playback_completion_confirmed(
+            effective_empty,
+            current_pos,
+            self.current_duration,
+            &mut self.empty_sink_since,
+            now,
+        );
+        if playback_finished && self.current_duration > 0 {
+            self.elapsed_before_pause = self.current_duration;
+        }
+
+        if let Some(devices) = available_devices {
+            if output_recovery_needed(
+                self.has_stream_handle,
+                self.current_device_name.as_deref(),
+                &devices,
+                &mut self.missing_device_since,
+                now,
+            ) {
+                let previous_device_name = self.current_device_name.clone();
+                let (saved_position, was_playing) = self.begin_output_rebuild(now, core);
+                effects.push(Effect::RecoverOutput {
+                    previous_device: previous_device_name,
+                    saved_pos: saved_position,
+                    was_playing,
+                });
+                playback_finished = false;
+            } else if self.waiting_for_output_recovery
+                && !self.has_sink
+                && self.preparing_track_id.is_none()
+                && core
+                    .cur_id()
+                    .and_then(|id| core.track(&id))
+                    .is_some_and(|t| t.is_sc())
+            {
+                effects.push(Effect::RetryOutputRestore);
+            } else {
+                self.waiting_for_output_recovery = false;
+            }
+        }
+
+        if playback_finished {
+            let Some(current_id) = core.cur_id() else {
+                return;
+            };
+            if self.last_finished_track_id.as_deref() == Some(current_id.as_str()) {
+                return;
+            }
+            if self.repeat_mode == RepeatMode::One {
+                self.last_finished_track_id = Some(current_id.clone());
+                self.handle_play_track(current_id, TrackStartMode::InQueue, core, effects);
+                return;
+            }
+            self.pending_advance = Some(PendingAdvance::TrackFinished);
+            if self.autoplay && core.q_ids().len() < AUTOPLAY_REFILL_THRESHOLD {
+                effects.push(Effect::SeedAutoplay {
+                    seed_id: current_id,
+                    sync: true,
+                });
+                return;
+            }
+            effects.extend(self.complete_advance(core));
+        }
+    }
+
+    fn dequeue_or_repeat(&mut self, current_id: Option<&str>, core: &Core) -> Option<String> {
+        if let Some(next) = core.dequeue() {
+            return Some(next);
+        }
+        if self.repeat_mode != RepeatMode::All {
+            return None;
+        }
+        if let Some(collection) = self.active_collection.as_mut() {
+            collection.restart_cycle(self.shuffle_enabled);
+            sync_collection_queue(core, collection, &[]);
+            return collection.current_id().map(ToOwned::to_owned);
+        }
+        current_id.map(ToOwned::to_owned)
+    }
+
+    fn disable_shuffle(&mut self, effects: &mut Vec<Effect>) {
+        if self.shuffle_enabled {
+            self.shuffle_enabled = false;
+            effects.push(Effect::NotifyShuffle(false));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::track::{Acc, Track};
+    use std::path::PathBuf;
+
+    fn local_track(id: &str, dur: u64) -> Track {
+        Track::new_local(
+            id.to_string(),
+            PathBuf::from(format!("/music/{id}.mp3")),
+            format!("Title {id}"),
+            Some("Artist".to_string()),
+            Some(dur),
+        )
+    }
+
+    fn remote_track(id: &str, dur: u64) -> Track {
+        Track::new_sc(
+            id.to_string(),
+            format!("Remote {id}"),
+            Some("Artist".to_string()),
+            None,
+            Some(dur),
+            Some(format!("https://example.com/{id}")),
+            None,
+            None,
+            Some(Acc::Play),
+        )
+    }
+
+    fn start_and_prepare(state: &mut PlayerState, core: &Core, id: &str, dur: u64, now: Instant) {
+        let effects = state.apply(Event::PlayTrack(id.to_string(), TrackStartMode::InQueue), core);
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id: pid, .. } if pid == id)));
+        state.apply(
+            Event::Prepared {
+                id: id.to_string(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Ok(dur),
+                now,
+            },
+            core,
+        );
+    }
+
+    #[test]
+    fn playback_completion_waits_for_debounce_when_not_near_track_end() {
+        let now = Instant::now();
+        let mut empty_since = None;
+
+        assert!(!playback_completion_confirmed(
+            true,
+            12,
+            120,
+            &mut empty_since,
+            now,
+        ));
+        assert!(!playback_completion_confirmed(
+            true,
+            12,
+            120,
+            &mut empty_since,
+            now + PLAYBACK_FINISH_DEBOUNCE - Duration::from_millis(1),
+        ));
+        assert!(playback_completion_confirmed(
+            true,
+            12,
+            120,
+            &mut empty_since,
+            now + PLAYBACK_FINISH_DEBOUNCE,
+        ));
+    }
+
+    #[test]
+    fn playback_completion_finishes_immediately_near_known_end() {
+        let now = Instant::now();
+        let mut empty_since = None;
+
+        assert!(playback_completion_confirmed(
+            true,
+            119,
+            120,
+            &mut empty_since,
+            now,
+        ));
+    }
+
+    #[test]
+    fn output_recovery_waits_for_sustained_device_loss() {
+        let now = Instant::now();
+        let mut missing_since = None;
+        let devices = vec!["Speakers".to_string()];
+
+        assert!(!output_recovery_needed(
+            true,
+            Some("Headphones"),
+            &devices,
+            &mut missing_since,
+            now,
+        ));
+        assert!(!output_recovery_needed(
+            true,
+            Some("Headphones"),
+            &devices,
+            &mut missing_since,
+            now + OUTPUT_DEVICE_MISSING_GRACE - Duration::from_millis(1),
+        ));
+        assert!(output_recovery_needed(
+            true,
+            Some("Headphones"),
+            &devices,
+            &mut missing_since,
+            now + OUTPUT_DEVICE_MISSING_GRACE,
+        ));
+    }
+
+    #[test]
+    fn next_and_prev_with_repeat_off_all_one() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120), local_track("b", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+
+        // Repeat Off: Next advances through queue, then stops when empty.
+        core.enqueue("b".to_string());
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        state.apply(Event::Next, &core);
+        assert_eq!(core.cur_id().as_deref(), Some("b"));
+        state.apply(
+            Event::Prepared {
+                id: "b".to_string(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Ok(120),
+                now,
+            },
+            &core,
+        );
+
+        // Prev within 3 seconds goes to previous track in history.
+        let prev_effects = state.apply(Event::Prev(now + Duration::from_secs(2)), &core);
+        assert_eq!(core.cur_id().as_deref(), Some("a"));
+        assert!(prev_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id, .. } if id == "a")));
+        state.apply(
+            Event::Prepared {
+                id: "a".to_string(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Ok(120),
+                now,
+            },
+            &core,
+        );
+
+        // Prev after 3 seconds restarts current track in place.
+        let restart_effects = state.apply(Event::Prev(now + Duration::from_secs(10)), &core);
+        assert!(restart_effects
+            .iter()
+            .any(|e| matches!(e, Effect::RestartInPlace(id) if id == "a")));
+
+        // Repeat Off with empty queue stops playback on Next.
+        let stop_effects = state.apply(Event::Next, &core);
+        assert_eq!(core.cur_id(), None);
+        assert!(stop_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Message(m) if m.contains("no next track"))));
+
+        // Repeat All with single track restarts the same track on Next.
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        state.apply(Event::ToggleRepeat, &core);
+        assert_eq!(state.repeat_mode, RepeatMode::All);
+        let repeat_all_effects = state.apply(Event::Next, &core);
+        assert!(repeat_all_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id, .. } if id == "a")));
+
+        // Repeat One restarts current track when it finishes.
+        state.apply(Event::ToggleRepeat, &core);
+        assert_eq!(state.repeat_mode, RepeatMode::One);
+        start_and_prepare(&mut state, &core, "a", 10, now);
+        let finish_effects = state.apply(
+            Event::Tick {
+                now: now + Duration::from_secs(10),
+                sink_empty: true,
+                available_devices: None,
+            },
+            &core,
+        );
+        assert!(finish_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id, .. } if id == "a")));
+    }
+
+    #[test]
+    fn shuffle_on_and_off_inside_collection() {
+        let core = Core::new();
+        let ids: Vec<String> = (1..=5).map(|i| format!("t{i}")).collect();
+        core.put_tracks(ids.iter().map(|id| local_track(id, 100)).collect());
+        core.put_tracks(vec![local_track("extra", 100)]);
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+
+        state.apply(
+            Event::PlayCollection(ids.clone(), 0, CollectionKind::Playlist),
+            &core,
+        );
+        assert_eq!(core.cur_id().as_deref(), Some("t1"));
+        assert_eq!(core.q_ids(), vec!["t2", "t3", "t4", "t5"]);
+
+        // External non-collection track queued after collection.
+        core.enqueue("extra".to_string());
+
+        // Turn shuffle on: keeps collection tracks + trailing extra.
+        let on_effects = state.apply(Event::ToggleShuffle, &core);
+        assert!(state.shuffle_enabled);
+        assert!(on_effects.contains(&Effect::NotifyShuffle(true)));
+        let shuffled = core.q_ids();
+        assert_eq!(shuffled.last().map(String::as_str), Some("extra"));
+        let mut shuffled_col: Vec<_> = shuffled[..4].to_vec();
+        shuffled_col.sort();
+        assert_eq!(shuffled_col, vec!["t2", "t3", "t4", "t5"]);
+
+        // Turn shuffle off: restores original collection order with trailing extra.
+        let off_effects = state.apply(Event::ToggleShuffle, &core);
+        assert!(!state.shuffle_enabled);
+        assert!(off_effects.contains(&Effect::NotifyShuffle(false)));
+        assert_eq!(core.q_ids(), vec!["t2", "t3", "t4", "t5", "extra"]);
+    }
+
+    #[test]
+    fn autoplay_refills_at_threshold() {
+        let core = Core::new();
+        let tracks: Vec<Track> = (0..=AUTOPLAY_REFILL_THRESHOLD)
+            .map(|i| remote_track(&format!("r{i}"), 180))
+            .collect();
+        core.put_tracks(tracks);
+        let mut state = PlayerState::new(true, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+
+        // At threshold (4 queued): Prepared should NOT trigger autoplay seed.
+        for i in 1..=AUTOPLAY_REFILL_THRESHOLD {
+            core.enqueue(format!("r{i}"));
+        }
+        state.apply(
+            Event::PlayTrack("r0".to_string(), TrackStartMode::InQueue),
+            &core,
+        );
+        let effects_at_threshold = state.apply(
+            Event::Prepared {
+                id: "r0".to_string(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Ok(180),
+                now,
+            },
+            &core,
+        );
+        assert!(!effects_at_threshold
+            .iter()
+            .any(|e| matches!(e, Effect::SeedAutoplay { .. })));
+
+        // Below threshold (3 queued): Next triggers sync SeedAutoplay before advancing.
+        core.dequeue();
+        assert_eq!(core.q_ids().len(), AUTOPLAY_REFILL_THRESHOLD - 1);
+        let next_effects = state.apply(Event::Next, &core);
+        assert!(next_effects.contains(&Effect::SeedAutoplay {
+            seed_id: "r0".to_string(),
+            sync: true,
+        }));
+    }
+
+    #[test]
+    fn track_does_not_finish_while_paused() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 10), local_track("b", 10)]);
+        core.enqueue("b".to_string());
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 10, now);
+        state.apply(Event::Pause(now + Duration::from_secs(5)), &core);
+        assert!(state.is_paused);
+
+        let effects = state.apply(
+            Event::Tick {
+                now: now + Duration::from_secs(20),
+                sink_empty: true,
+                available_devices: None,
+            },
+            &core,
+        );
+        assert!(effects.is_empty());
+        assert_eq!(core.cur_id().as_deref(), Some("a"));
+        assert_eq!(core.q_ids(), vec!["b"]);
+    }
+
+    #[test]
+    fn device_loss_and_recovery_preserves_track_and_position() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        let t_lost = now + Duration::from_secs(17);
+
+        // First missing observation starts grace timer without recovering yet.
+        let first = state.apply(
+            Event::Tick {
+                now: t_lost,
+                sink_empty: false,
+                available_devices: Some(vec!["Speakers".to_string()]),
+            },
+            &core,
+        );
+        assert!(first.is_empty());
+
+        // After OUTPUT_DEVICE_MISSING_GRACE, recovery preserves track & position.
+        let t_recover = t_lost + OUTPUT_DEVICE_MISSING_GRACE;
+        let second = state.apply(
+            Event::Tick {
+                now: t_recover,
+                sink_empty: false,
+                available_devices: Some(vec!["Speakers".to_string()]),
+            },
+            &core,
+        );
+        assert_eq!(
+            second,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 19,
+                was_playing: true,
+            }]
+        );
+        assert_eq!(core.cur_id().as_deref(), Some("a"));
+        assert_eq!(state.elapsed_before_pause, 19);
+
+        state.finish_output_rebuild("Speakers".to_string(), Some(120), true, false, t_recover);
+        assert!(state.has_stream_handle);
+        assert!(state.has_sink);
+        assert_eq!(state.current_device_name.as_deref(), Some("Speakers"));
+        assert_eq!(state.position_at(t_recover), 19);
+    }
+}
