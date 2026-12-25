@@ -297,6 +297,67 @@ impl PlayerState {
         }
     }
 
+    pub(crate) fn needs_polling(&self) -> bool {
+        self.waiting_for_output_recovery || self.missing_device_since.is_some()
+    }
+
+    pub(crate) fn mark_output_unavailable(&mut self) {
+        self.waiting_for_output_recovery = true;
+    }
+
+    pub(crate) fn defer_sink_seek(&mut self, new_pos: u64, resume: bool, core: &Core) {
+        self.preparing_track_id = None;
+        self.has_sink = false;
+        self.elapsed_before_pause = new_pos;
+        self.playback_start = None;
+        if resume {
+            self.is_paused = false;
+        }
+        if self.has_restore_target(core) {
+            self.waiting_for_output_recovery = true;
+        }
+    }
+
+    pub(crate) fn sync_output_on_wake(
+        &mut self,
+        available_devices: &[String],
+        now: Instant,
+        core: &Core,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if !self.has_stream_handle || self.current_device_name.is_none() {
+            if available_devices.is_empty() {
+                return effects;
+            }
+            self.missing_device_since = None;
+            let (saved_pos, was_playing) = self.begin_output_rebuild(now, core);
+            effects.push(Effect::RecoverOutput {
+                previous_device: None,
+                saved_pos,
+                was_playing,
+            });
+            return effects;
+        }
+        let missing = output_recovery_needed(
+            self.has_stream_handle,
+            self.current_device_name.as_deref(),
+            available_devices,
+            &mut self.missing_device_since,
+            now,
+        );
+        if missing || (!available_devices.is_empty() && self.missing_device_since.is_some()) {
+            self.missing_device_since = None;
+            let previous_device = self.current_device_name.clone();
+            let (saved_pos, was_playing) = self.begin_output_rebuild(now, core);
+            effects.push(Effect::RecoverOutput {
+                previous_device,
+                saved_pos,
+                was_playing,
+            });
+        }
+        effects
+    }
+
     pub(crate) fn has_restore_target(&self, core: &Core) -> bool {
         core.cur_id().is_some() || self.current_file_path.is_some()
     }
@@ -384,6 +445,10 @@ impl PlayerState {
             }
             (PendingAdvance::TrackFinished, None) => {
                 self.last_finished_track_id = current_id;
+                self.has_sink = false;
+                self.playback_start = None;
+                self.empty_sink_since = None;
+                effects.push(Effect::DropSink);
             }
         }
         effects
@@ -391,7 +456,9 @@ impl PlayerState {
 
     pub(crate) fn begin_output_rebuild(&mut self, now: Instant, core: &Core) -> (u64, bool) {
         let saved_position = self.position_at(now);
-        let was_playing = !self.is_paused && (self.has_sink || self.has_restore_target(core));
+        let was_playing = !self.is_paused
+            && self.last_finished_track_id.is_none()
+            && (self.has_sink || self.has_restore_target(core));
         self.preparing_track_id = None;
         self.has_sink = false;
         self.has_stream_handle = false;
@@ -411,6 +478,7 @@ impl PlayerState {
     ) {
         self.has_stream_handle = true;
         self.current_device_name = Some(device_name);
+        self.missing_device_since = None;
         if let Some(duration) = restored_duration {
             self.has_sink = true;
             self.current_duration = duration;
@@ -491,7 +559,10 @@ impl PlayerState {
         self.has_sink = false;
         effects.push(Effect::DropSink);
 
-        if !self.has_stream_handle {
+        if !self.has_stream_handle || self.missing_device_since.is_some() {
+            if self.missing_device_since.is_some() {
+                self.waiting_for_output_recovery = true;
+            }
             effects.push(Effect::Message(
                 "No audio output available; waiting for another device".to_string(),
             ));
@@ -597,7 +668,10 @@ impl PlayerState {
 
     fn handle_pause(&mut self, now: Instant, core: &Core, effects: &mut Vec<Effect>) {
         self.preparing_track_id = None;
-        if !self.is_paused && (self.has_sink || self.has_restore_target(core)) {
+        if !self.is_paused
+            && (self.has_sink
+                || (self.has_restore_target(core) && self.last_finished_track_id.is_none()))
+        {
             self.elapsed_before_pause = self.position_at(now);
             self.is_paused = true;
             self.playback_start = None;
@@ -628,6 +702,17 @@ impl PlayerState {
             .and_then(|id| core.track(&id))
             .filter(|t| t.is_sc())
         {
+            self.is_paused = false;
+            self.playback_start = None;
+            if self.missing_device_since.is_some() {
+                self.has_sink = false;
+                self.waiting_for_output_recovery = true;
+                effects.push(Effect::DropSink);
+                effects.push(Effect::Message(
+                    "No audio output available; waiting for another device".to_string(),
+                ));
+                return;
+            }
             effects.push(Effect::Message(
                 "Refreshing YouTube audio stream...".to_string(),
             ));
@@ -635,8 +720,21 @@ impl PlayerState {
             effects.push(Effect::Prepare { id: track.id, offset: resume_pos, paused: false, preserve_on_error: true });
             return;
         }
-        if !self.has_sink {
-            effects.push(Effect::RestoreSink(resume_pos));
+        if !self.has_sink || self.missing_device_since.is_some() {
+            if self.missing_device_since.is_some() && !self.has_sink {
+                self.is_paused = false;
+                self.playback_start = None;
+                self.waiting_for_output_recovery = true;
+                effects.push(Effect::Message(
+                    "No audio output available; waiting for another device".to_string(),
+                ));
+            } else if !self.has_sink {
+                effects.push(Effect::RestoreSink(resume_pos));
+            } else {
+                self.is_paused = false;
+                self.playback_start = Some(now);
+                effects.push(Effect::PlaySink);
+            }
             return;
         }
         self.is_paused = false;
@@ -740,7 +838,8 @@ impl PlayerState {
         effects: &mut Vec<Effect>,
     ) {
         let current_pos = self.position_at(now);
-        let effective_empty = self.has_sink && !self.is_paused && sink_empty;
+        let effective_empty =
+            self.has_sink && !self.is_paused && self.missing_device_since.is_none() && sink_empty;
         let mut playback_finished = playback_completion_confirmed(
             effective_empty,
             current_pos,
@@ -771,10 +870,8 @@ impl PlayerState {
             } else if self.waiting_for_output_recovery
                 && !self.has_sink
                 && self.preparing_track_id.is_none()
-                && core
-                    .cur_id()
-                    .and_then(|id| core.track(&id))
-                    .is_some_and(|t| t.is_sc())
+                && self.has_restore_target(core)
+                && self.last_finished_track_id.is_none()
             {
                 effects.push(Effect::RetryOutputRestore);
             } else {
@@ -1179,5 +1276,231 @@ mod tests {
         assert!(state.has_sink);
         assert_eq!(state.current_device_name.as_deref(), Some("Speakers"));
         assert_eq!(state.position_at(t_recover), 19);
+    }
+
+    #[test]
+    fn failed_device_switch_marks_recovery_and_recovers_playing() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        let t_switch = now + Duration::from_secs(25);
+        let (saved_pos, was_playing) = state.begin_output_rebuild(t_switch, &core);
+        assert_eq!(saved_pos, 25);
+        assert!(was_playing);
+
+        state.mark_output_unavailable();
+        assert!(state.needs_polling());
+        assert!(!state.has_stream_handle);
+
+        let tick_effects = state.apply(
+            Event::Tick {
+                now: t_switch + Duration::from_millis(750),
+                sink_empty: false,
+                available_devices: Some(vec!["Speakers".to_string()]),
+            },
+            &core,
+        );
+        assert_eq!(
+            tick_effects,
+            vec![Effect::RecoverOutput {
+                previous_device: None,
+                saved_pos: 25,
+                was_playing: true,
+            }]
+        );
+        state.finish_output_rebuild(
+            "Speakers".to_string(),
+            Some(120),
+            true,
+            false,
+            t_switch + Duration::from_millis(750),
+        );
+        assert!(!state.is_paused);
+        assert!(!state.needs_polling());
+        assert_eq!(state.position_at(t_switch + Duration::from_millis(750)), 25);
+    }
+
+    #[test]
+    fn paused_wake_recovers_before_seek_or_prev_and_defers_on_empty_listing() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        state.apply(Event::Pause(now + Duration::from_secs(20)), &core);
+        assert!(!state.needs_polling());
+
+        // Another device exists when unplugged while paused -> recover immediately on wake.
+        let wake = state.sync_output_on_wake(&["Speakers".to_string()], now + Duration::from_secs(30), &core);
+        assert_eq!(
+            wake,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 20,
+                was_playing: false,
+            }]
+        );
+        state.finish_output_rebuild("Speakers".to_string(), Some(120), false, false, now + Duration::from_secs(30));
+        assert!(state.is_paused);
+        assert_eq!(state.current_device_name.as_deref(), Some("Speakers"));
+
+        // If only device disappeared (empty listing), wake does not switch immediately,
+        // and defer_sink_seek keeps the target position without calling try_seek on a dead sink.
+        let empty_wake = state.sync_output_on_wake(&[], now + Duration::from_secs(35), &core);
+        assert!(empty_wake.is_empty());
+        assert!(state.missing_device_since.is_some());
+        assert!(state.needs_polling());
+        state.defer_sink_seek(45, false, &core);
+        assert!(!state.has_sink);
+        assert_eq!(state.elapsed_before_pause, 45);
+        assert!(state.is_paused);
+        assert!(state.waiting_for_output_recovery);
+    }
+
+    #[test]
+    fn stopped_wake_recovers_before_playing_new_track() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        assert!(!state.needs_polling());
+        let wake = state.sync_output_on_wake(&["Speakers".to_string()], now + Duration::from_secs(10), &core);
+        assert_eq!(
+            wake,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 0,
+                was_playing: false,
+            }]
+        );
+        state.finish_output_rebuild("Speakers".to_string(), None, false, false, now + Duration::from_secs(10));
+        assert_eq!(state.current_device_name.as_deref(), Some("Speakers"));
+
+        let play = state.apply(
+            Event::PlayTrack("a".to_string(), TrackStartMode::InQueue),
+            &core,
+        );
+        assert!(play
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id, .. } if id == "a")));
+    }
+
+    #[test]
+    fn paused_unplug_only_device_resume_remembers_playing_when_replugged() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        state.apply(Event::Pause(now + Duration::from_secs(15)), &core);
+
+        let t_resume = now + Duration::from_secs(20);
+        assert!(state.sync_output_on_wake(&[], t_resume, &core).is_empty());
+        state.apply(Event::Resume(t_resume), &core);
+        assert!(!state.is_paused);
+
+        let t_lost = t_resume + OUTPUT_DEVICE_MISSING_GRACE;
+        let recover = state.apply(
+            Event::Tick {
+                now: t_lost,
+                sink_empty: false,
+                available_devices: Some(vec![]),
+            },
+            &core,
+        );
+        assert_eq!(
+            recover,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 17,
+                was_playing: true,
+            }]
+        );
+        state.mark_output_unavailable();
+        assert!(!state.is_paused);
+
+        let t_replug = t_lost + Duration::from_secs(5);
+        let replug = state.apply(
+            Event::Tick {
+                now: t_replug,
+                sink_empty: false,
+                available_devices: Some(vec!["Speakers".to_string()]),
+            },
+            &core,
+        );
+        assert_eq!(
+            replug,
+            vec![Effect::RecoverOutput {
+                previous_device: None,
+                saved_pos: 17,
+                was_playing: true,
+            }]
+        );
+        state.finish_output_rebuild("Speakers".to_string(), Some(120), true, false, t_replug);
+        assert!(!state.is_paused);
+        assert!(state.has_sink);
+        assert_eq!(state.position_at(t_replug), 17);
+    }
+
+    #[test]
+    fn resume_with_momentary_empty_device_list_does_not_switch_devices() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        state.apply(Event::Pause(now + Duration::from_secs(10)), &core);
+
+        let t_resume = now + Duration::from_secs(12);
+        let wake = state.sync_output_on_wake(&[], t_resume, &core);
+        assert!(wake.is_empty());
+        let resume_effects = state.apply(Event::Resume(t_resume), &core);
+        assert_eq!(resume_effects, vec![Effect::PlaySink]);
+        assert_eq!(state.current_device_name.as_deref(), Some("Headphones"));
+
+        let next_tick = state.apply(
+            Event::Tick {
+                now: t_resume + Duration::from_millis(750),
+                sink_empty: false,
+                available_devices: Some(vec!["Speakers".to_string(), "Headphones".to_string()]),
+            },
+            &core,
+        );
+        assert!(next_tick.is_empty());
+        assert_eq!(state.current_device_name.as_deref(), Some("Headphones"));
+        assert!(state.missing_device_since.is_none());
+    }
+
+    #[test]
+    fn last_track_finish_drops_sink_and_lets_loop_sleep() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 10)]);
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 10, now);
+        let finish_effects = state.apply(
+            Event::Tick {
+                now: now + Duration::from_secs(10),
+                sink_empty: true,
+                available_devices: None,
+            },
+            &core,
+        );
+        assert!(finish_effects.contains(&Effect::DropSink));
+        assert!(!state.has_sink);
+        assert!(!state.needs_polling());
+        assert_eq!(state.last_finished_track_id.as_deref(), Some("a"));
+
+        // Subsequent device check when already finished must not restart the finished track.
+        let (_pos, was_playing) = state.begin_output_rebuild(now + Duration::from_secs(20), &core);
+        assert!(!was_playing);
     }
 }

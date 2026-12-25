@@ -663,81 +663,6 @@ pub(crate) fn prefetch_remote_track_bytes(sc_client: &Arc<SoundCloudClient>, tra
     let _ = sc_client.stream(&track);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn seek_current_sink(
-    sink: &mut Option<Sink>,
-    stream_handle: Option<&OutputStreamHandle>,
-    current_track_id: &Option<String>,
-    core: &Core,
-    sc_client: &Arc<SoundCloudClient>,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
-    target_secs: u64,
-    current_duration: &mut u64,
-    elapsed_before_pause: &mut u64,
-    playback_start: &mut Option<Instant>,
-    is_paused: bool,
-) -> anyhow::Result<()> {
-    let target_secs = if *current_duration > 0 {
-        target_secs.min(*current_duration)
-    } else {
-        target_secs
-    };
-
-    let current_track = current_track_id.as_ref().and_then(|id| core.track(id));
-
-    if let Some(track) = current_track.as_ref().filter(|track| track.is_sc()) {
-        let handle = stream_handle
-            .ok_or_else(|| anyhow::anyhow!("No audio output is available for seeking"))?;
-
-        *sink = None;
-
-        let (new_sink, duration) = prepare_track_sink_at(
-            handle,
-            track,
-            sc_client,
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
-            target_secs,
-        )?;
-
-        if is_paused {
-            new_sink.pause();
-            *playback_start = None;
-        } else {
-            new_sink.play();
-            *playback_start = Some(Instant::now());
-        }
-
-        *current_duration = duration;
-        *elapsed_before_pause = target_secs;
-        *sink = Some(new_sink);
-
-        return Ok(());
-    }
-
-    let Some(active_sink) = sink.as_ref() else {
-        return Ok(());
-    };
-
-    active_sink
-        .try_seek(Duration::from_secs(target_secs))
-        .map_err(|err| anyhow::anyhow!("Seek failed: {:?}", err))?;
-
-    *elapsed_before_pause = target_secs;
-    *playback_start = if is_paused {
-        None
-    } else {
-        Some(Instant::now())
-    };
-
-    Ok(())
-}
-
 fn restart_sink_in_place(
     sink: &Option<Sink>,
     elapsed_before_pause: &mut u64,
@@ -1521,7 +1446,7 @@ impl AudioDriver {
         const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
         let playing = self.sink.is_some() && !self.state.is_paused;
-        if !playing && !self.state.waiting_for_output_recovery {
+        if !playing && !self.state.needs_polling() {
             return None;
         }
         let device_wait = DEVICE_CHECK_INTERVAL
@@ -1542,7 +1467,8 @@ impl AudioDriver {
 
         loop {
             let now = Instant::now();
-            let cmd = match self.next_poll_timeout(now) {
+            let poll_timeout = self.next_poll_timeout(now);
+            let cmd = match poll_timeout {
                 None => match rx.recv() {
                     Ok(cmd) => Some(cmd),
                     Err(_) => break,
@@ -1555,6 +1481,21 @@ impl AudioDriver {
             };
 
             if let Some(cmd) = cmd {
+                let cmd_now = Instant::now();
+                if !matches!(
+                    cmd,
+                    PlaybackCommand::Quit
+                        | PlaybackCommand::Prepared(..)
+                        | PlaybackCommand::SwitchDevice(_)
+                ) && (poll_timeout.is_none()
+                    || cmd_now.saturating_duration_since(self.last_device_check)
+                        >= Duration::from_millis(750))
+                {
+                    self.last_device_check = cmd_now;
+                    let devices = list_output_device_names(&self.host);
+                    let effects = self.state.sync_output_on_wake(&devices, cmd_now, &self.core);
+                    self.apply_effects(effects);
+                }
                 if self.handle_command(cmd, Instant::now()) {
                     break;
                 }
@@ -1627,7 +1568,13 @@ impl AudioDriver {
             Effect::DropSink => self.sink = None,
             Effect::RestoreSink(position) => self.restore_sink(position, false, false),
             Effect::RestartInPlace(id) => {
-                if !restart_sink_in_place(
+                if self.state.missing_device_since.is_some() {
+                    self.sink = None;
+                    self.state.defer_sink_seek(0, true, &self.core);
+                    self.msg_tx
+                        .send("No audio output available; waiting for another device".to_string())
+                        .ok();
+                } else if !restart_sink_in_place(
                     &self.sink,
                     &mut self.state.elapsed_before_pause,
                     &mut self.state.playback_start,
@@ -1755,7 +1702,12 @@ impl AudioDriver {
             }
             Ok(None) if retry => self.state.waiting_for_output_recovery = false,
             Ok(None) => {}
-            Err(_) if retry => {}
+            Err(err) if retry => {
+                if !restore_target_is_remote(&self.core, &cur_id) {
+                    self.state.waiting_for_output_recovery = false;
+                    self.msg_tx.send(err.to_string()).ok();
+                }
+            }
             Err(err) => {
                 self.msg_tx.send(err.to_string()).ok();
             }
@@ -1827,9 +1779,10 @@ impl AudioDriver {
                                 "audio output unavailable; waiting for another device ({err})"
                             ))
                             .ok();
-                        self.state.waiting_for_output_recovery = true;
+                        self.state.mark_output_unavailable();
                     }
                 } else {
+                    self.state.mark_output_unavailable();
                     self.msg_tx.send(err.to_string()).ok();
                 }
             }
@@ -1841,7 +1794,14 @@ impl AudioDriver {
         let effects = self.state.reset_for_file(path.clone(), &self.core);
         self.apply_effects(effects);
         self.sink = None;
-        let Some(handle) = self.stream_handle.as_ref() else {
+        let Some(handle) = self
+            .stream_handle
+            .as_ref()
+            .filter(|_| self.state.missing_device_since.is_none())
+        else {
+            if self.state.missing_device_since.is_some() {
+                self.state.mark_output_unavailable();
+            }
             self.msg_tx
                 .send("No audio output available; waiting for another device".to_string())
                 .ok();
@@ -1874,6 +1834,16 @@ impl AudioDriver {
         } else {
             target
         };
+        if self.state.missing_device_since.is_some() {
+            self.sink = None;
+            self.state.defer_sink_seek(new_pos, false, &self.core);
+            if self.state.has_restore_target(&self.core) {
+                self.msg_tx
+                    .send("No audio output available; waiting for another device".to_string())
+                    .ok();
+            }
+            return;
+        }
         let cur_id = self.core.cur_id();
         if let Some(track) = cur_id.as_deref().and_then(|id| self.core.track(id)).filter(|t| t.is_sc()) {
             if self.stream_handle.is_none() {
@@ -1903,25 +1873,14 @@ impl AudioDriver {
             self.restore_sink(new_pos, self.state.is_paused, false);
             return;
         }
-        if let Err(err) = seek_current_sink(
-            &mut self.sink,
-            self.stream_handle.as_ref(),
-            &cur_id,
-            &self.core,
-            &self.sc_client,
-            self.fft_processor.clone(),
-            self.visualizer_tx.clone(),
-            self.visualizer_enabled.clone(),
-            self.volume,
-            new_pos,
-            &mut self.state.current_duration,
-            &mut self.state.elapsed_before_pause,
-            &mut self.state.playback_start,
-            self.state.is_paused,
-        ) {
-            self.msg_tx.send(err.to_string()).ok();
+        let Some(active_sink) = self.sink.as_ref() else {
+            return;
+        };
+        if let Err(err) = active_sink.try_seek(Duration::from_secs(new_pos)) {
+            self.msg_tx.send(format!("Seek failed: {err:?}")).ok();
         } else {
-            self.state.has_sink = self.sink.is_some();
+            self.state.elapsed_before_pause = new_pos;
+            self.state.playback_start = (!self.state.is_paused).then_some(Instant::now());
         }
     }
 
@@ -1953,19 +1912,7 @@ impl AudioDriver {
             }
             PlaybackCommand::PlayFile(path) => self.handle_play_file(path),
             PlaybackCommand::Pause => self.dispatch(Event::Pause(now)),
-            PlaybackCommand::Resume | PlaybackCommand::TogglePause
-                if self.state.is_paused =>
-            {
-                if let Some(name) = self.state.current_device_name.clone() {
-                    if !list_output_device_names(&self.host).contains(&name) {
-                        let (pos, _) = self.state.begin_output_rebuild(now, &self.core);
-                        self.rebuild_output(None, true, Some(name), pos, true);
-                        return false;
-                    }
-                }
-                self.dispatch(Event::Resume(now));
-            }
-            PlaybackCommand::Resume => {}
+            PlaybackCommand::Resume => self.dispatch(Event::Resume(now)),
             PlaybackCommand::TogglePause => self.dispatch(Event::TogglePause(now)),
             PlaybackCommand::Stop => self.dispatch(Event::Stop),
             PlaybackCommand::Enqueue(id) => self.core.enqueue(id),
