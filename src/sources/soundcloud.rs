@@ -166,7 +166,14 @@ impl SoundCloudClient {
         if self.cfg.is_none() {
             st.msg = Some("set SOUNDCLOUD_CLIENT_ID and SOUNDCLOUD_CLIENT_SECRET".to_string());
         } else if !st.user {
-            st.msg = Some("app auth ready, press l to sign in".to_string());
+            let paths = crate::appdata::AppPaths::discover();
+            let keybindings = fs::read_to_string(&paths.config_file)
+                .ok()
+                .and_then(|txt| serde_json::from_str::<crate::appdata::AppConfig>(&txt).ok())
+                .map(|cfg| cfg.keybindings)
+                .unwrap_or_default();
+            let login_key = keybindings.primary_label(crate::appdata::Action::YoutubeLogin);
+            st.msg = Some(format!("app auth ready, press {login_key} to sign in"));
         }
         st
     }

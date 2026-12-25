@@ -7,7 +7,7 @@ use crate::downloads::{download_track, DownloadFormat};
 use crate::lyrics::{LyricsClient, LyricsDoc};
 use crate::playback::{CollectionKind, PlaybackCommand, PlaybackHandle, RepeatMode};
 use crate::sources::soundcloud::{build_auth_link, Ql, ScState, SoundCloudClient};
-use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -17,6 +17,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use std::cmp::min;
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Write};
 use std::process::Command;
@@ -108,6 +109,7 @@ pub struct App {
     devs: Vec<(String, bool)>,
     show_help: bool,
     help_scroll: u16,
+    help_max_scroll: u16,
     show_dev: bool,
     show_fld: bool,
     show_lyrics: bool,
@@ -172,10 +174,7 @@ impl App {
         let mut fld_st = ListState::default();
         fld_st.select(Some(0));
 
-        let initial_msg = keybindings
-            .warnings()
-            .first()
-            .map(|w| (w.clone(), Instant::now()));
+        let has_warnings = !keybindings.warnings().is_empty();
 
         Self {
             md: if core.sc_on() { Mode::Sc } else { Mode::Local },
@@ -190,8 +189,9 @@ impl App {
             dev_st,
             fld_st,
             devs: Vec::new(),
-            show_help: false,
+            show_help: has_warnings,
             help_scroll: 0,
+            help_max_scroll: 0,
             show_dev: false,
             show_fld: false,
             show_lyrics: false,
@@ -212,7 +212,7 @@ impl App {
             sc_busy: false,
             sc_info: ScState::default(),
             fld: None,
-            msg: initial_msg,
+            msg: None,
             buffering_started: None,
             playback_error: None,
             show_buffering_status,
@@ -362,7 +362,11 @@ impl App {
     fn add_q(&mut self) {
         if let Some(track) = self.pick_track() {
             if track.is_remote_browse() {
-                self.note("use P to play or Q to queue this playlist or album");
+                self.note(format!(
+                    "use {} to play or {} to queue this playlist or album",
+                    self.keybindings.primary_label(Action::PlayCollection),
+                    self.keybindings.primary_label(Action::QueueCollection),
+                ));
                 return;
             }
             let id = track.id;
@@ -1060,6 +1064,61 @@ impl App {
         };
         self.dispatch_normal_action(action, cfg, paths)
     }
+
+    fn handle_help_key(&mut self, key: &KeyEvent) {
+        let action = self.keybindings.action_for_key(key);
+        if key.code == KeyCode::Esc || matches!(action, Some(Action::Quit | Action::Help)) {
+            self.show_help = false;
+            self.help_scroll = 0;
+            self.img.mark();
+        } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
+            self.help_scroll = self.help_scroll.saturating_add(1).min(self.help_max_scroll);
+        } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
+            self.help_scroll = self.help_scroll.saturating_sub(1);
+        } else if key.code == KeyCode::PageDown {
+            self.help_scroll = self.help_scroll.saturating_add(6).min(self.help_max_scroll);
+        } else if key.code == KeyCode::PageUp {
+            self.help_scroll = self.help_scroll.saturating_sub(6);
+        }
+    }
+
+    fn handle_folders_key(&mut self, key: &KeyEvent) -> bool {
+        let action = self.keybindings.action_for_key(key);
+        if key.code == KeyCode::Esc {
+            self.show_fld = false;
+            self.img.mark();
+        } else if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Char('d') {
+            if let Some(i) = self.fld_st.selected() {
+                let _ = self.core.remove_scan_path(i);
+            }
+        } else if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Char('a') {
+            self.fld = None;
+            self.show_fld = false;
+            self.inp = true;
+            self.img.mark();
+        } else if key.code == KeyCode::Enter {
+            let ps = self.core.scan_paths.lock().unwrap();
+            self.fld = if ps.is_empty() {
+                None
+            } else {
+                self.fld_st.selected()
+            };
+            drop(ps);
+            self.show_fld = false;
+            self.inp = true;
+            self.img.mark();
+        } else if action == Some(Action::LocalFolders) {
+            self.show_fld = false;
+            self.img.mark();
+        } else if action == Some(Action::Quit) {
+            return true;
+        } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
+            self.next_fld();
+        } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
+            self.prev_fld();
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1283,21 +1342,7 @@ pub fn run_ui(
                     }
 
                     if app.show_help {
-                        if key.code == KeyCode::Esc
-                            || matches!(action, Some(Action::Quit | Action::Help))
-                        {
-                            app.show_help = false;
-                            app.help_scroll = 0;
-                            app.img.mark();
-                        } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
-                            app.help_scroll = app.help_scroll.saturating_add(1);
-                        } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
-                            app.help_scroll = app.help_scroll.saturating_sub(1);
-                        } else if key.code == KeyCode::PageDown {
-                            app.help_scroll = app.help_scroll.saturating_add(6);
-                        } else if key.code == KeyCode::PageUp {
-                            app.help_scroll = app.help_scroll.saturating_sub(6);
-                        }
+                        app.handle_help_key(&key);
                         continue;
                     }
 
@@ -1331,38 +1376,11 @@ pub fn run_ui(
                     }
 
                     if app.show_fld {
-                        if key.code == KeyCode::Esc || action == Some(Action::LocalFolders) {
-                            app.show_fld = false;
-                            app.img.mark();
-                        } else if action == Some(Action::Quit) {
+                        if app.handle_folders_key(&key) {
                             match shutdown_daemon_from_cfg(&cfg) {
                                 Ok(()) => break 'ui true,
                                 Err(err) => app.note(err),
                             }
-                        } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
-                            app.next_fld();
-                        } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
-                            app.prev_fld();
-                        } else if key.code == KeyCode::Char('d') {
-                            if let Some(i) = app.fld_st.selected() {
-                                let _ = app.core.remove_scan_path(i);
-                            }
-                        } else if key.code == KeyCode::Enter {
-                            let ps = app.core.scan_paths.lock().unwrap();
-                            app.fld = if ps.is_empty() {
-                                None
-                            } else {
-                                app.fld_st.selected()
-                            };
-                            drop(ps);
-                            app.show_fld = false;
-                            app.inp = true;
-                            app.img.mark();
-                        } else if key.code == KeyCode::Char('a') {
-                            app.fld = None;
-                            app.show_fld = false;
-                            app.inp = true;
-                            app.img.mark();
                         }
                         continue;
                     }
@@ -2012,13 +2030,26 @@ fn draw_list_box(f: &mut Frame, app: &mut App, area: Rect) {
         items.push(ListItem::new(txt).style(st));
     }
     if items.is_empty() {
+        let kb = &app.keybindings;
         let empty = match app.md {
-            Mode::Local => "No local tracks found. Add a folder with --path or press / to search.",
-            Mode::Sc if app.sc_busy => "Searching YouTube Music...",
-            Mode::Sc if app.sc_info.user => {
-                "Press g for Home, m for My Playlists, / to search, Enter to open playlists."
-            }
-            Mode::Sc => "Press g for Home, / to search, or sign in with l for account playlists.",
+            Mode::Local => format!(
+                "No local tracks found. Add a folder with --path or press {} to search.",
+                kb.primary_label(Action::Search)
+            ),
+            Mode::Sc if app.sc_busy => "Searching YouTube Music...".to_string(),
+            Mode::Sc if app.sc_info.user => format!(
+                "Press {} for Home, {} for My Playlists, {} to search, {} to open playlists.",
+                kb.primary_label(Action::YoutubeHome),
+                kb.primary_label(Action::AccountPlaylists),
+                kb.primary_label(Action::Search),
+                kb.primary_label(Action::PlayOrOpen),
+            ),
+            Mode::Sc => format!(
+                "Press {} for Home, {} to search, or sign in with {} for account playlists.",
+                kb.primary_label(Action::YoutubeHome),
+                kb.primary_label(Action::Search),
+                kb.primary_label(Action::YoutubeLogin),
+            ),
         };
         items.push(ListItem::new(empty).style(Style::default().fg(Color::Rgb(104, 113, 124))));
     }
@@ -2336,20 +2367,33 @@ fn draw_info_box(f: &mut Frame, app: &App, area: Rect) {
                 sel.who(),
                 Style::default().fg(Color::Rgb(170, 178, 190)),
             )));
+            let kb = &app.keybindings;
             if sel.is_remote_browse() {
+                let hint = if sel.is_artist_browse() {
+                    format!(
+                        "Press {} to open this artist page",
+                        kb.primary_label(Action::PlayOrOpen)
+                    )
+                } else {
+                    format!(
+                        "Press {} to open it, {} to play it, or {} to queue it",
+                        kb.primary_label(Action::PlayOrOpen),
+                        kb.primary_label(Action::PlayCollection),
+                        kb.primary_label(Action::QueueCollection),
+                    )
+                };
                 lines.push(Line::from(Span::styled(
-                    if sel.is_artist_browse() {
-                        "Press Enter to open this artist page"
-                    } else {
-                        "Press Enter to open it, P to play it, or Q to queue it"
-                    },
+                    hint,
                     Style::default().fg(Color::Rgb(104, 113, 124)),
                 )));
             } else if matches!(app.sc_view_kind, ViewKind::Collection(_))
                 && sel.is_playable_remote()
             {
                 lines.push(Line::from(Span::styled(
-                    "Enter plays from here and queues the rest of this collection",
+                    format!(
+                        "{} plays from here and queues the rest of this collection",
+                        kb.primary_label(Action::PlayOrOpen)
+                    ),
                     Style::default().fg(Color::Rgb(104, 113, 124)),
                 )));
             }
@@ -2526,13 +2570,27 @@ fn draw_foot(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn build_help_lines(keybindings: &Keybindings, two_columns: bool) -> Vec<Line<'static>> {
-    let mut lines = vec![
+    let mut lines = Vec::new();
+    if !keybindings.warnings().is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Config Warnings",
+            Style::default().fg(Color::LightRed).bold(),
+        )));
+        for warning in keybindings.warnings() {
+            lines.push(Line::from(Span::styled(
+                format!("! {warning}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        lines.push(Line::from(""));
+    }
+    lines.extend([
         Line::from(Span::styled(
             "YTuff Keys",
             Style::default().fg(Color::Cyan).bold(),
         )),
         Line::from(""),
-    ];
+    ]);
 
     let entries = Action::ALL
         .iter()
@@ -2616,38 +2674,93 @@ fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
     lines
         .iter()
         .map(|line| {
-            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return 1;
-            }
-            let mut rows = 1usize;
-            let mut col = 0usize;
-            for word in text.split_whitespace() {
-                let w = word.chars().count();
-                if col == 0 {
-                    rows += w.saturating_sub(1) / max_w;
-                    col = ((w - 1) % max_w) + 1;
-                } else if col + 1 + w <= max_w {
-                    col += 1 + w;
-                } else {
-                    rows += 1 + w.saturating_sub(1) / max_w;
-                    col = ((w - 1) % max_w) + 1;
+            let mut rows = 0usize;
+            let mut line_has_content = false;
+            let mut line_width = 0usize;
+            let mut word_width = 0usize;
+            let mut ws_widths: VecDeque<usize> = VecDeque::new();
+            let mut ws_total = 0usize;
+            let mut non_ws_prev = false;
+            let mut utf8_buf = [0u8; 4];
+
+            for ch in line.spans.iter().flat_map(|s| s.content.chars()) {
+                let is_ws = ch.is_whitespace();
+                let sym_w = Span::raw(&*ch.encode_utf8(&mut utf8_buf)).width();
+                if sym_w > max_w {
+                    continue;
                 }
+
+                let word_found = non_ws_prev && is_ws;
+                let trimmed_overflow = !line_has_content && word_width + sym_w > max_w;
+                let ws_overflow = !line_has_content && ws_total + sym_w > max_w;
+
+                if word_found || trimmed_overflow || ws_overflow {
+                    if line_has_content {
+                        line_width += ws_total;
+                    }
+                    if word_width > 0 {
+                        line_has_content = true;
+                        line_width += word_width;
+                    }
+                    ws_widths.clear();
+                    ws_total = 0;
+                    word_width = 0;
+                }
+
+                let line_full = line_width >= max_w;
+                let pending_word_overflow =
+                    sym_w > 0 && line_width + ws_total + word_width >= max_w;
+
+                if line_full || pending_word_overflow {
+                    let mut remaining = max_w.saturating_sub(line_width);
+                    rows += 1;
+                    line_has_content = false;
+                    line_width = 0;
+
+                    while let Some(&w) = ws_widths.front() {
+                        if w > remaining {
+                            break;
+                        }
+                        ws_total -= w;
+                        remaining -= w;
+                        ws_widths.pop_front();
+                    }
+
+                    if is_ws && ws_widths.is_empty() {
+                        continue;
+                    }
+                }
+
+                if is_ws {
+                    ws_total += sym_w;
+                    ws_widths.push_back(sym_w);
+                } else {
+                    word_width += sym_w;
+                }
+                non_ws_prev = !is_ws;
             }
-            rows
+
+            if !line_has_content && word_width == 0 && ws_total > 0 {
+                rows += 1;
+            }
+            if line_has_content || word_width > 0 {
+                rows += 1;
+            }
+            rows.max(1)
         })
         .sum()
 }
 
-fn draw_help(f: &mut Frame, app: &App, area: Rect) {
+fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
     let box_a = centered(area, 82, 86);
     let two_columns = box_a.width >= 96;
     let lines = build_help_lines(&app.keybindings, two_columns);
     let inner_w = box_a.width.saturating_sub(2);
     let inner_h = box_a.height.saturating_sub(2) as usize;
     let max_scroll = wrapped_line_count(&lines, inner_w).saturating_sub(inner_h) as u16;
-    let scroll = app.help_scroll.min(max_scroll);
+    app.help_max_scroll = max_scroll;
+    app.help_scroll = app.help_scroll.min(max_scroll);
+    let scroll = app.help_scroll;
     let title = if max_scroll > 0 {
         " Help (Up/Down scroll) "
     } else {
@@ -3044,15 +3157,15 @@ fn centered(r: Rect, px: u16, py: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::{
-        buffering_elapsed_label, buffering_spinner, build_help_lines, draw_help, is_playback_error,
-        trim,
-        App, NormalActionOutcome, ScSrv,
+        buffering_elapsed_label, buffering_spinner, build_help_lines, draw_help, draw_list_box,
+        is_playback_error, trim, App, Mode, NormalActionOutcome, ScSrv,
     };
     use crate::appdata::{Action, AppConfig, AppPaths, KeyBind, Keybindings};
     use crate::core::Core;
     use crate::playback::{PlaybackCommand, PlaybackHandle};
-    use crossterm::event::{KeyCode, KeyEvent};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
 
@@ -3179,19 +3292,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn help_overlay_scrolls_to_bottom_at_80_columns() {
-        let (mut app, _rx) = test_app(Keybindings::default());
-        app.show_help = true;
-        app.help_scroll = u16::MAX;
-
-        let backend = ratatui::backend::TestBackend::new(80, 24);
-        let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        terminal
-            .draw(|f| draw_help(f, &app, f.area()))
-            .unwrap();
-
-        let buffer = terminal.backend().buffer();
+    fn render_buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
         let mut text = String::new();
         for y in 0..buffer.area.height {
             for x in 0..buffer.area.width {
@@ -3199,9 +3300,186 @@ mod tests {
             }
             text.push('\n');
         }
+        text
+    }
+
+    #[test]
+    fn help_overlay_scrolls_to_bottom_at_narrow_widths() {
+        for width in [60u16, 70, 76, 80] {
+            let (mut app, _rx) = test_app(Keybindings::default());
+            app.show_help = true;
+            app.help_scroll = u16::MAX;
+
+            let backend = ratatui::backend::TestBackend::new(width, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| draw_help(f, &mut app, f.area()))
+                .unwrap();
+
+            let text = render_buffer_text(terminal.backend().buffer());
+            let box_rows = text
+                .lines()
+                .filter(|line| line.contains('│'))
+                .map(|line| {
+                    line.trim()
+                        .trim_start_matches('│')
+                        .trim_end_matches('│')
+                        .trim()
+                        .to_string()
+                })
+                .collect::<Vec<_>>();
+            let joined = box_rows.join(" ");
+            assert!(
+                joined.contains("minimizes to tray"),
+                "expected bottom help line to be visible when scrolled at {width} cols:\n{text}"
+            );
+            assert!(
+                box_rows
+                    .last()
+                    .is_some_and(|last| last.contains("tray")),
+                "expected last rendered row inside box to hold the final word at {width} cols (no overshoot or hidden rows):\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_scroll_clamps_stored_value_so_up_responds_immediately() {
+        let (mut app, _rx) = test_app(Keybindings::default());
+        app.show_help = true;
+
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_help(f, &mut app, f.area()))
+            .unwrap();
+        let max_scroll = app.help_max_scroll;
+        assert!(max_scroll > 0);
+
+        for _ in 0..(max_scroll + 25) {
+            app.handle_help_key(&KeyEvent::from(KeyCode::Down));
+        }
+        app.handle_help_key(&KeyEvent::from(KeyCode::PageDown));
+        assert_eq!(app.help_scroll, max_scroll);
+
+        app.handle_help_key(&KeyEvent::from(KeyCode::Up));
+        assert_eq!(app.help_scroll, max_scroll - 1);
+    }
+
+    #[test]
+    fn folders_overlay_does_not_clash_with_remapped_actions() {
+        // 1. "download": "Ctrl+d" must not trigger 'd' (remove folder) in Folders overlay.
+        let mut dl_value = serde_json::to_value(AppConfig::default()).unwrap();
+        dl_value["keybindings"] = serde_json::json!({ "download": "Ctrl+d" });
+        let dl_cfg = serde_json::from_value::<AppConfig>(dl_value).unwrap();
+        let (mut app, _rx) = test_app(dl_cfg.keybindings);
+        app.core
+            .scan_paths
+            .lock()
+            .unwrap()
+            .extend([PathBuf::from("/music/one"), PathBuf::from("/music/two")]);
+        app.show_fld = true;
+        app.fld_st.select(Some(0));
+
+        let should_quit = app.handle_folders_key(&KeyEvent::new(
+            KeyCode::Char('d'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(!should_quit);
+        assert_eq!(app.core.scan_paths.lock().unwrap().len(), 2);
+
+        // 2. "quit": "d" must still let 'd' remove the selected folder instead of quitting.
+        let mut quit_value = serde_json::to_value(AppConfig::default()).unwrap();
+        quit_value["keybindings"] = serde_json::json!({ "quit": "d" });
+        let quit_cfg = serde_json::from_value::<AppConfig>(quit_value).unwrap();
+        let (mut app2, _rx2) = test_app(quit_cfg.keybindings);
+        app2.core
+            .scan_paths
+            .lock()
+            .unwrap()
+            .extend([PathBuf::from("/music/one"), PathBuf::from("/music/two")]);
+        app2.show_fld = true;
+        app2.fld_st.select(Some(0));
+
+        let should_quit =
+            app2.handle_folders_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(!should_quit, "plain 'd' in Folders overlay should not quit");
+        let remaining = app2.core.scan_paths.lock().unwrap().clone();
+        assert_eq!(remaining, vec![PathBuf::from("/music/two")]);
+
+        // 3. "add_to_queue": "Ctrl+a" must not trigger 'a' (search all folders).
+        let mut add_value = serde_json::to_value(AppConfig::default()).unwrap();
+        add_value["keybindings"] = serde_json::json!({ "add_to_queue": "Ctrl+a" });
+        let add_cfg = serde_json::from_value::<AppConfig>(add_value).unwrap();
+        let (mut app3, _rx3) = test_app(add_cfg.keybindings);
+        app3.show_fld = true;
+        let should_quit = app3.handle_folders_key(&KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(!should_quit);
+        assert!(app3.show_fld);
+        assert!(!app3.inp);
+
+        // 4. "quit": "a" must still let 'a' trigger search all folders instead of quitting.
+        let mut quit_a_value = serde_json::to_value(AppConfig::default()).unwrap();
+        quit_a_value["keybindings"] = serde_json::json!({ "quit": "a" });
+        let quit_a_cfg = serde_json::from_value::<AppConfig>(quit_a_value).unwrap();
+        let (mut app4, _rx4) = test_app(quit_a_cfg.keybindings);
+        app4.show_fld = true;
+        let should_quit =
+            app4.handle_folders_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(!should_quit, "plain 'a' in Folders overlay should not quit");
+        assert!(!app4.show_fld);
+        assert!(app4.inp);
+    }
+
+    #[test]
+    fn startup_opens_help_with_all_config_warnings_at_80_columns() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value["keybindings"] = serde_json::json!({
+            "next_track": "p",
+            "cycle_repeat": "n"
+        });
+        let cfg = serde_json::from_value::<AppConfig>(value).unwrap();
+        let (mut app, _rx) = test_app(cfg.keybindings);
+        assert!(app.show_help);
+
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_help(f, &mut app, f.area()))
+            .unwrap();
+
+        let text = render_buffer_text(terminal.backend().buffer());
+        assert!(text.contains("Config Warnings"));
+        assert!(text.contains("next_track"));
+        assert!(text.contains("cycle_repeat"));
+    }
+
+    #[test]
+    fn empty_list_hints_reflect_remapped_keys() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value["keybindings"] = serde_json::json!({
+            "search": "f",
+            "seek_forward_30": null,
+            "youtube_home": "H",
+            "youtube_login": "w"
+        });
+        let cfg = serde_json::from_value::<AppConfig>(value).unwrap();
+        let (mut app, _rx) = test_app(cfg.keybindings);
+        app.md = Mode::Sc;
+        app.sc_info.user = false;
+
+        let backend = ratatui::backend::TestBackend::new(100, 10);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_list_box(f, &mut app, f.area()))
+            .unwrap();
+
+        let text = render_buffer_text(terminal.backend().buffer());
         assert!(
-            text.contains("minimizes to tray"),
-            "expected bottom help line to be visible when scrolled at 80 cols:\n{text}"
+            text.contains("Press H for Home, f to search, or sign in with w"),
+            "expected remapped keys in empty-list hint:\n{text}"
         );
     }
 }

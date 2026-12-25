@@ -410,13 +410,29 @@ impl KeyBind {
             if ch.is_control() {
                 return Err(format!("control character is not a valid key binding: '{raw}'"));
             }
+            if shift && (ctrl || alt || !ch.is_ascii_alphabetic()) {
+                return Err(format!(
+                    "Shift+ modifier cannot be used in '{raw}'; bind the character directly or omit Shift+"
+                ));
+            }
             if shift && ch.is_ascii_alphabetic() {
                 ch = ch.to_ascii_uppercase();
-            } else if (ctrl || alt) && !shift && ch.is_ascii_alphabetic() {
+            } else if (ctrl || alt) && ch.is_ascii_alphabetic() {
                 ch = ch.to_ascii_lowercase();
+            }
+            if ctrl && !alt && matches!(ch, 'm' | 'i') {
+                let equivalent = if ch == 'm' { "Enter" } else { "Tab" };
+                return Err(format!(
+                    "'{raw}' is sent as {equivalent} by most terminals; bind '{equivalent}' instead"
+                ));
             }
             KeyCode::Char(ch)
         } else {
+            if shift && (ctrl || alt || !rest.eq_ignore_ascii_case("tab")) {
+                return Err(format!(
+                    "Shift+ modifier is not supported for '{raw}'"
+                ));
+            }
             match rest.to_ascii_lowercase().as_str() {
                 "space" => KeyCode::Char(' '),
                 "enter" | "return" => KeyCode::Enter,
@@ -665,53 +681,59 @@ impl Keybindings {
             applied_overrides.insert(action, deduped);
         }
 
-        // Apply overrides one by one, skipping any that conflict with an existing binding.
-        let mut resolved = Self::default().bindings;
-        for (&action, keys) in &applied_overrides {
-            resolved.insert(action, keys.clone());
-        }
-
-        let mut seen: HashMap<KeyBind, Action> = HashMap::new();
-        // Check defaults of non-overridden actions first, then overridden actions.
-        for &action in Action::ALL {
-            if applied_overrides.contains_key(&action) {
-                continue;
+        // Resolve overrides iteratively so any rejected override's default keys
+        // are put back into `seen` before remaining overrides are validated.
+        loop {
+            let mut seen: HashMap<KeyBind, Action> = HashMap::new();
+            for &action in Action::ALL {
+                if applied_overrides.contains_key(&action) {
+                    continue;
+                }
+                if let Some(keys) = keymap.bindings.get(&action) {
+                    for key in keys {
+                        seen.insert(*key, action);
+                    }
+                }
             }
-            if let Some(keys) = resolved.get(&action) {
+
+            let mut rejected = None;
+            for (&action, keys) in &applied_overrides {
+                for key in keys {
+                    if let Some(&existing) = seen.get(key) {
+                        rejected = Some((
+                            action,
+                            format!(
+                                "keybinding conflict for '{}': '{}' is already assigned to '{}'; using default",
+                                action.config_name(),
+                                key,
+                                existing.config_name()
+                            ),
+                        ));
+                        break;
+                    }
+                }
+                if rejected.is_some() {
+                    break;
+                }
                 for key in keys {
                     seen.insert(*key, action);
                 }
             }
-        }
-        for (action, keys) in applied_overrides {
-            let mut conflict = None;
-            for key in &keys {
-                if let Some(&existing) = seen.get(key) {
-                    conflict = Some(format!(
-                        "keybinding conflict for '{}': '{}' is already assigned to '{}'; using default",
-                        action.config_name(),
-                        key,
-                        existing.config_name()
-                    ));
-                    break;
+
+            match rejected {
+                Some((action, msg)) => {
+                    warnings.push(msg);
+                    applied_overrides.remove(&action);
                 }
-            }
-            if let Some(msg) = conflict {
-                warnings.push(msg);
-                resolved.insert(
-                    action,
-                    keymap.bindings.get(&action).cloned().unwrap_or_default(),
-                );
-            } else {
-                for key in &keys {
-                    seen.insert(*key, action);
-                }
-                resolved.insert(action, keys.clone());
-                keymap.overrides.insert(action, keys);
+                None => break,
             }
         }
 
-        keymap.bindings = resolved;
+        for (action, keys) in applied_overrides {
+            keymap.bindings.insert(action, keys.clone());
+            keymap.overrides.insert(action, keys);
+        }
+
         keymap.warnings = warnings;
         keymap
     }
@@ -1662,6 +1684,126 @@ mod tests {
             assert_eq!(parsed.to_string(), raw);
         }
         assert_eq!(KeyBind::parse(" ").unwrap().to_string(), "Space");
+        assert_eq!(KeyBind::parse("Shift+n").unwrap().to_string(), "N");
+        assert_eq!(KeyBind::parse("Shift+Tab").unwrap().to_string(), "BackTab");
         assert!(KeyBind::parse("").is_err());
+    }
+
+    #[test]
+    fn conflicting_fallback_never_leaves_two_actions_on_one_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytuff_conflict_load_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            playlists_file: dir.join("playlists.json"),
+            lyrics_dir: dir.join("lyrics"),
+            downloads_dir: dir.join("downloads"),
+        };
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut raw = serde_json::to_value(AppConfig::default()).unwrap();
+        raw["keybindings"] = serde_json::json!({
+            "next_track": "p",
+            "cycle_repeat": "n"
+        });
+        fs::write(&paths.config_file, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let cfg = AppConfig::load(&paths).unwrap();
+        cfg.keybindings
+            .validate()
+            .expect("loaded config must never assign two actions to the same key");
+        assert_eq!(
+            cfg.keybindings.keys(Action::NextTrack),
+            &[KeyBind::parse("n").unwrap()]
+        );
+        assert_eq!(
+            cfg.keybindings.keys(Action::CycleRepeat),
+            &[KeyBind::parse("R").unwrap()]
+        );
+        assert_eq!(cfg.keybindings.warnings().len(), 2);
+
+        // Also check when an earlier override targets the fallback default of a later conflicting override.
+        raw["keybindings"] = serde_json::json!({
+            "switch_mode": "n",
+            "next_track": "p"
+        });
+        fs::write(&paths.config_file, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+        let cfg2 = AppConfig::load(&paths).unwrap();
+        cfg2.keybindings
+            .validate()
+            .expect("loaded config must keep unique keys across all actions");
+        assert_eq!(
+            cfg2.keybindings.keys(Action::SwitchMode),
+            &[KeyBind::parse("s").unwrap()]
+        );
+        assert_eq!(
+            cfg2.keybindings.keys(Action::NextTrack),
+            &[KeyBind::parse("n").unwrap()]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unworkable_keybindings_are_rejected_and_warned() {
+        for invalid in [
+            "Shift+Left",
+            "Shift+Right",
+            "Shift+1",
+            "Shift+/",
+            "Ctrl+Shift+n",
+            "Alt+Shift+n",
+            "Ctrl+Shift+Tab",
+            "Ctrl+m",
+            "Ctrl+M",
+            "Ctrl+i",
+            "Ctrl+I",
+        ] {
+            assert!(
+                KeyBind::parse(invalid).is_err(),
+                "expected '{invalid}' to be rejected"
+            );
+        }
+
+        // Ctrl+<uppercase> normalizes to Ctrl+<lowercase> so it matches Ctrl+n uniformly.
+        assert_eq!(
+            KeyBind::parse("Ctrl+N").unwrap(),
+            KeyBind::parse("Ctrl+n").unwrap()
+        );
+
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value["keybindings"] = serde_json::json!({
+            "seek_backward_5": "Shift+Left",
+            "next_track": "Ctrl+Shift+n",
+            "play_or_open": "Ctrl+m",
+            "lyrics": "Ctrl+i"
+        });
+        let cfg = serde_json::from_value::<AppConfig>(value).unwrap();
+        assert_eq!(cfg.keybindings.warnings().len(), 4);
+        assert_eq!(
+            cfg.keybindings.keys(Action::SeekBackward5),
+            &[KeyBind::parse("Left").unwrap()]
+        );
+        assert_eq!(
+            cfg.keybindings.keys(Action::NextTrack),
+            &[KeyBind::parse("n").unwrap()]
+        );
+        assert_eq!(
+            cfg.keybindings.keys(Action::PlayOrOpen),
+            &[KeyBind::parse("Enter").unwrap()]
+        );
+        assert_eq!(
+            cfg.keybindings.keys(Action::Lyrics),
+            &[KeyBind::parse("y").unwrap()]
+        );
     }
 }

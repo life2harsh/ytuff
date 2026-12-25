@@ -286,7 +286,7 @@ Press `?` or `h` inside YTuff to open the built in help (generated from your act
 
 ### Customizing keybindings
 
-Override any action in the `keybindings` object in `config.json` with a key string, an array of keys, or `null` to unbind an action. Any omitted action keeps its default binding, and assigning the same key to two actions is rejected when loading `config.json`.
+Override any action in the `keybindings` object in `config.json` with a key string, an array of keys, or `null` to unbind an action. Any omitted action keeps its default binding; unknown, invalid, or conflicting overrides are ignored with a warning in the Help overlay and keep the default binding.
 
 ```json
 {
