@@ -718,7 +718,17 @@ impl YouTubeClient {
 
         let cached = match self.cached_stream(&tr.id) {
             Some(cached) => cached,
-            None => self.resolve_stream_deduped(&tr.id)?,
+            None => {
+                let generation = self.session_generation();
+                match self.resolve_stream_deduped(&tr.id) {
+                    // Login or logout discards the old account's stream. Retry
+                    // once so the track still plays under the new session.
+                    Err(_) if self.session_generation() != generation => {
+                        self.resolve_stream_deduped(&tr.id)?
+                    }
+                    result => result?,
+                }
+            }
         };
         let duration_secs = cached.duration_secs.or(tr.dur);
         Ok(ScStream {
@@ -4030,14 +4040,25 @@ echo '{"User-Agent":"test","Referer":"https://www.youtube.com/"}'
 
     #[cfg(unix)]
     #[test]
-    fn logout_rejects_inflight_stream_for_leader_and_waiter() {
+    fn logout_retries_inflight_stream() {
+        check_session_change_retries_inflight_stream(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_switch_retries_inflight_stream() {
+        check_session_change_retries_inflight_stream(Some("SID=new"));
+    }
+
+    #[cfg(unix)]
+    fn check_session_change_retries_inflight_stream(new_cookie: Option<&str>) {
         let dir = tempfile::tempdir().unwrap();
         let counter = dir.path().join("count");
         install_fake_ytdlp(dir.path(), 1, &counter);
 
         with_fake_ytdlp_path(dir.path(), || {
             let client = Arc::new(YouTubeClient::new(Ql::Low));
-            client.apply_session(Some("SID=test".into()), None);
+            client.apply_session(Some("SID=old".into()), None);
             let track = test_track("yt:logoutinflight");
             let resolve = || {
                 let client = Arc::clone(&client);
@@ -4056,15 +4077,21 @@ echo '{"User-Agent":"test","Referer":"https://www.youtube.com/"}'
                 assert!(Instant::now() < deadline, "waiter never joined prefetch");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            client.clear_session();
-            for thread in [leader, waiter] {
-                let err = thread.join().unwrap().unwrap_err();
-                assert!(err.to_string().contains("session changed"), "{err:#}");
+            client.apply_session(new_cookie.map(str::to_string), None);
+            let [left, right] = [leader, waiter].map(|thread| {
+                thread
+                    .join()
+                    .unwrap()
+                    .expect("session change should retry the stream")
+            });
+            for stream in [&left, &right] {
+                let cookie = stream.download_cookie.as_ref().map(|c| c.0.as_str());
+                assert_eq!(cookie, new_cookie, "stream came from the old session");
             }
-            assert!(client.cached_stream(&track.id).is_none());
-            client
-                .stream(&track)
-                .expect("new session should resolve independently");
+            assert!(Arc::ptr_eq(&left.resolution, &right.resolution));
+            let cached = client.cached_stream(&track.id).unwrap();
+            assert!(Arc::ptr_eq(&cached.resolution, &left.resolution));
+            // One resolve per session: the retries are deduplicated too.
             assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2);
         });
     }
