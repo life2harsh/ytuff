@@ -877,7 +877,6 @@ pub struct AppConfig {
     pub autoplay: bool,
     pub lyrics_enabled: bool,
     pub auto_fetch_lyrics: bool,
-    pub daemon_addr: String,
     pub downloads_dir: Option<PathBuf>,
     pub youtube_cookie_header: Option<String>,
     pub youtube_cookie_file: Option<PathBuf>,
@@ -903,7 +902,6 @@ impl Default for AppConfig {
             autoplay: false,
             lyrics_enabled: true,
             auto_fetch_lyrics: true,
-            daemon_addr: "127.0.0.1:38185".to_string(),
             downloads_dir: None,
             youtube_cookie_header: None,
             youtube_cookie_file: None,
@@ -1485,6 +1483,23 @@ mod tests {
         assert_eq!(
             parse_cookie_source(raw).as_deref(),
             Some("VISITOR_INFO1_LIVE=abc; SID=def")
+        );
+    }
+
+    #[test]
+    fn config_from_before_ipc_v2_still_loads() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("daemon_addr".into(), "127.0.0.1:38185".into());
+
+        let config: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(config.quality, AppConfig::default().quality);
+        let saved = serde_json::to_value(&config).unwrap();
+        assert!(
+            saved.get("daemon_addr").is_none(),
+            "the old key is dropped on save"
         );
     }
 

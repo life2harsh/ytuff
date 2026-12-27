@@ -234,8 +234,10 @@ src/
 ├─ attach.rs
 ├─ auth.rs
 ├─ daemon.rs
+├─ daemon_protocol.md
 ├─ discord_rpc.rs
 ├─ downloads.rs
+├─ ipc.rs
 ├─ library_cache.rs
 ├─ lyrics.rs
 ├─ main.rs
@@ -253,8 +255,9 @@ Main pieces:
 
 * `main.rs`: CLI entry point and commands
 * `ui/`: terminal UI
-* `daemon.rs`: background playback process
-* `attach.rs`: UI to daemon proxy
+* `daemon.rs`: background playback process and its IPC protocol (see `daemon_protocol.md`)
+* `ipc.rs`: per-user socket / named pipe, token handshake, framing
+* `attach.rs`: UI to daemon proxy (one subscribed connection, no polling)
 * `playback/`: audio output, FFmpeg streaming, local decode fallback
 * `sources/`: local files and YouTube Music resolution
 * `downloads.rs`: track and playlist downloads

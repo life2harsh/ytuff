@@ -5,6 +5,7 @@ mod core;
 mod daemon;
 mod discord_rpc;
 mod downloads;
+mod ipc;
 mod library_cache;
 mod lyrics;
 mod media_controls;
@@ -76,6 +77,12 @@ enum Command {
     Daemon,
     #[command(hide = true)]
     Tray,
+    /// Print the daemon's request counters (for checking that nothing polls it)
+    #[command(hide = true)]
+    DaemonStats,
+    /// Subscribe to the daemon and print each pushed event as a JSON line
+    #[command(hide = true)]
+    DaemonEvents,
     Status,
     Search {
         query: String,
@@ -288,7 +295,7 @@ fn main() -> Result<()> {
         None | Some(Command::Tui) => run_tui(&runtime),
         Some(Command::Daemon) => daemon::run_daemon(runtime.paths.clone(), runtime.cfg.clone()),
         Some(Command::Tray) => tray::run_tray(runtime.paths.clone(), runtime.cfg.clone()),
-        Some(Command::Status) => show_status(&runtime, cli.json),
+        Some(Command::Status) => show_status(cli.json),
         Some(Command::Search { query, limit }) => search_tracks(&runtime, query, *limit, cli.json),
         Some(Command::Play { input }) => play_input(&runtime, input),
         Some(Command::Like { input }) => like_command(&runtime, input.as_deref()),
@@ -312,7 +319,7 @@ fn main() -> Result<()> {
         Some(Command::Library { command }) => {
             let changed = library_command(&mut runtime, command, cli.json)?;
             if changed {
-                maybe_restart_daemon(&runtime)?;
+                maybe_restart_daemon()?;
             }
             Ok(())
         }
@@ -341,7 +348,7 @@ fn main() -> Result<()> {
         Some(Command::Auth { command }) => {
             let changed = auth_command(&mut runtime, command, cli.json)?;
             if changed {
-                maybe_restart_daemon(&runtime)?;
+                maybe_restart_daemon()?;
             }
             Ok(())
         }
@@ -364,7 +371,9 @@ fn main() -> Result<()> {
                 runtime.cfg.start_background_on_boot
             )
         }),
-        Some(Command::Shutdown) => shutdown_daemon(&runtime),
+        Some(Command::Shutdown) => shutdown_daemon(),
+        Some(Command::DaemonStats) => daemon_stats(),
+        Some(Command::DaemonEvents) => daemon_events(),
     }
 }
 
@@ -545,8 +554,7 @@ fn run_tui(runtime: &Runtime) -> Result<()> {
     let ui_client = Arc::new(runtime.make_client()?);
     let playback_client = Arc::new(runtime.make_client()?);
     let shared_cfg = Arc::new(Mutex::new(runtime.cfg.clone()));
-    let playback =
-        attach::start_daemon_playback_proxy(core.clone(), runtime.cfg.daemon_addr.clone());
+    let playback = attach::start_daemon_playback_proxy(core.clone());
     ui::run_ui(
         core,
         playback,
@@ -557,8 +565,8 @@ fn run_tui(runtime: &Runtime) -> Result<()> {
     )
 }
 
-fn show_status(runtime: &Runtime, json: bool) -> Result<()> {
-    match send_request(&runtime.cfg.daemon_addr, &RpcRequest::Status) {
+fn show_status(json: bool) -> Result<()> {
+    match send_request(&RpcRequest::Status) {
         Ok(response) => {
             let status = response
                 .status
@@ -568,10 +576,10 @@ fn show_status(runtime: &Runtime, json: bool) -> Result<()> {
         Err(_) => print_json_or_text(
             &serde_json::json!({
                 "running": false,
-                "addr": runtime.cfg.daemon_addr,
+                "endpoint": daemon::endpoint_description(),
             }),
             json,
-            || format!("daemon not running on {}", runtime.cfg.daemon_addr),
+            || format!("daemon not running on {}", daemon::endpoint_description()),
         ),
     }
 }
@@ -622,7 +630,7 @@ fn play_input(runtime: &Runtime, input: &str) -> Result<()> {
 fn like_command(runtime: &Runtime, input: Option<&str>) -> Result<()> {
     let track = match input {
         Some(input) => runtime.resolve_track(input)?,
-        None => current_daemon_track(runtime)?,
+        None => current_daemon_track()?,
     };
     let video_id = track
         .remote_video_id()
@@ -771,8 +779,7 @@ fn playlist_command(runtime: &Runtime, command: &PlaylistCommand, json: bool) ->
 
 fn lyrics_command(runtime: &Runtime, input: Option<&str>, cached: bool, json: bool) -> Result<()> {
     if input.is_none() {
-        if let Ok(response) = send_request(&runtime.cfg.daemon_addr, &RpcRequest::Lyrics { cached })
-        {
+        if let Ok(response) = send_request(&RpcRequest::Lyrics { cached }) {
             if let Some(doc) = response.lyrics {
                 return print_json_or_text(&doc, json, || render_lyrics(&doc));
             }
@@ -782,7 +789,7 @@ fn lyrics_command(runtime: &Runtime, input: Option<&str>, cached: bool, json: bo
     let lyrics = LyricsClient::new(runtime.paths.clone());
     let track = match input {
         Some(input) => runtime.resolve_track(input)?,
-        None => current_daemon_track(runtime)?,
+        None => current_daemon_track()?,
     };
     let doc = if cached {
         lyrics.cached_track(&track)?
@@ -1158,15 +1165,15 @@ fn shell_escape_arg(value: &str) -> String {
     format!("'{}'", escaped)
 }
 
-fn maybe_restart_daemon(runtime: &Runtime) -> Result<()> {
-    if send_request(&runtime.cfg.daemon_addr, &RpcRequest::Ping).is_ok() {
-        let _ = daemon::shutdown_and_wait(&runtime.cfg.daemon_addr, Duration::from_secs(3));
+fn maybe_restart_daemon() -> Result<()> {
+    if send_request(&RpcRequest::Ping).is_ok() {
+        let _ = daemon::shutdown_and_wait(Duration::from_secs(3));
     }
     Ok(())
 }
 
-fn shutdown_daemon(runtime: &Runtime) -> Result<()> {
-    match daemon::shutdown_and_wait(&runtime.cfg.daemon_addr, Duration::from_secs(3)) {
+fn shutdown_daemon() -> Result<()> {
+    match daemon::shutdown_and_wait(Duration::from_secs(3)) {
         Ok(()) => {
             println!("daemon stopped");
             Ok(())
@@ -1175,9 +1182,37 @@ fn shutdown_daemon(runtime: &Runtime) -> Result<()> {
     }
 }
 
-fn current_daemon_track(runtime: &Runtime) -> Result<Track> {
-    let response = send_request(&runtime.cfg.daemon_addr, &RpcRequest::Status)
-        .context("No active daemon track is available")?;
+fn daemon_stats() -> Result<()> {
+    let response = send_request(&RpcRequest::Stats).context("daemon is not running")?;
+    println!("{}", response.message);
+    Ok(())
+}
+
+fn daemon_events() -> Result<()> {
+    use crate::daemon::{ClientSignal, DaemonClient};
+    use std::io::Write;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let client = DaemonClient::connect(move |signal| {
+        let _ = tx.send(signal);
+    })
+    .context("daemon is not running")?;
+    client.request(&RpcRequest::Subscribe)?;
+    let mut out = std::io::stdout().lock();
+    for signal in rx {
+        match signal {
+            ClientSignal::Event(event) => {
+                writeln!(out, "{}", serde_json::to_string(&event)?)?;
+                out.flush()?;
+            }
+            ClientSignal::Closed => break,
+        }
+    }
+    Ok(())
+}
+
+fn current_daemon_track() -> Result<Track> {
+    let response =
+        send_request(&RpcRequest::Status).context("No active daemon track is available")?;
     response
         .status
         .and_then(|status| status.current)
@@ -1197,7 +1232,7 @@ fn playlist_tracks(runtime: &Runtime, name: &str) -> Result<Vec<Track>> {
 
 fn send_daemon(runtime: &Runtime, request: &RpcRequest) -> Result<crate::daemon::RpcResponse> {
     daemon::ensure_daemon(&runtime.paths)?;
-    send_request(&runtime.cfg.daemon_addr, request)
+    send_request(request)
 }
 
 fn simple_request(runtime: &Runtime, request: &RpcRequest, message: &str) -> Result<()> {

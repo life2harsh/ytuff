@@ -550,7 +550,6 @@ scan_paths
 autoplay
 lyrics_enabled
 auto_fetch_lyrics
-daemon_addr
 downloads_dir
 youtube_cookie_header
 youtube_cookie_file
@@ -559,6 +558,11 @@ start_background_on_boot
 show_buffering_status
 keybindings
 ```
+
+The daemon no longer uses a TCP port. It listens on a per-user socket
+(`$XDG_RUNTIME_DIR/ytuff/daemon.sock`) or named pipe on Windows, so an old
+`daemon_addr` entry in your config is ignored. See
+[src/daemon_protocol.md](src/daemon_protocol.md).
 
 ## Development
 

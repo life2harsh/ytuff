@@ -1,31 +1,48 @@
+//! The background daemon and its IPC protocol (v2). See `daemon_protocol.md` next to
+//! this file for the wire format.
+
 use crate::appdata::{AppConfig, AppPaths};
 use crate::core::track::Track;
 use crate::core::Core;
+use crate::ipc::{self, Endpoint, Hello, HelloReply, SharedStream, PROTOCOL_VERSION};
 use crate::lyrics::{LyricsClient, LyricsDoc};
 use crate::playback::{self, PlaybackCommand, RepeatMode};
 use crate::sources::soundcloud::{Ql, SoundCloudClient};
 use anyhow::{anyhow, Context, Result};
+use interprocess::local_socket::{prelude::*, Stream};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Write};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the daemon checks its own state for changes to push to subscribers.
+const WATCH_INTERVAL: Duration = Duration::from_millis(40);
+/// The v1 daemon's TCP address, only used to stop a pre-upgrade daemon.
+const LEGACY_TCP_ADDR: &str = "127.0.0.1:38185";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RpcRequest {
     Ping,
     Status,
-    PlayTrack { track: Track },
-    PlayTracks { tracks: Vec<Track> },
-    EnqueueTrack { track: Track },
-    EnqueueTracks { tracks: Vec<Track> },
+    PlayTrack {
+        track: Track,
+    },
+    PlayTracks {
+        tracks: Vec<Track>,
+    },
+    EnqueueTrack {
+        track: Track,
+    },
+    EnqueueTracks {
+        tracks: Vec<Track>,
+    },
     Pause,
     Resume,
     Stop,
@@ -38,16 +55,95 @@ pub enum RpcRequest {
     ToggleRepeat,
     ToggleShuffle,
     ToggleVisualizer,
-    SkipForward { secs: u64 },
-    SkipBackward { secs: u64 },
+    SkipForward {
+        secs: u64,
+    },
+    SkipBackward {
+        secs: u64,
+    },
     ListDevices,
-    SwitchDevice { name: String },
+    SwitchDevice {
+        name: String,
+    },
     ClearQueue,
-    SetAutoplay { enabled: bool },
-    SetSleep { minutes: Option<u64> },
-    Lyrics { cached: bool },
+    SetAutoplay {
+        enabled: bool,
+    },
+    SetSleep {
+        minutes: Option<u64>,
+    },
+    Lyrics {
+        cached: bool,
+    },
     ReloadAuth,
     Shutdown,
+    /// Start receiving [`DaemonEvent`]s on this connection, beginning with a snapshot.
+    Subscribe,
+    /// Request counters (the message is a JSON object), e.g. to check nothing polls.
+    Stats,
+}
+
+/// Client to daemon: a request with an id the response will echo.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClientFrame {
+    pub id: u64,
+    pub request: RpcRequest,
+}
+
+/// Daemon to client.
+// short-lived messages sent once through a channel; boxing them buys nothing
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Response { id: u64, response: RpcResponse },
+    Event { event: DaemonEvent },
+}
+
+/// Pushed to subscribed connections whenever the matching part of the state changes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    /// Full state, sent once right after `Subscribe`.
+    Snapshot {
+        status: Box<PlayerStatus>,
+    },
+    /// The current track changed.
+    Track {
+        current: Option<Track>,
+    },
+    /// Playback position, duration or play/pause changed (about once a second while playing).
+    Position {
+        position_secs: u64,
+        duration_secs: u64,
+        is_playing: bool,
+    },
+    /// The queue changed: the new order as ids, plus full tracks only for ids the
+    /// subscriber hasn't been sent before.
+    Queue {
+        ids: Vec<String>,
+        added: Vec<Track>,
+    },
+    Settings {
+        settings: PlayerSettings,
+    },
+    Devices {
+        devices: Vec<(String, bool)>,
+    },
+    /// The playback message changed (`None` = cleared).
+    Message {
+        text: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlayerSettings {
+    pub autoplay: bool,
+    pub repeat_mode: RepeatMode,
+    pub shuffle_on: bool,
+    pub volume: f32,
+    pub sleep_remaining_secs: Option<u64>,
+    pub lyrics_cached: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -93,6 +189,36 @@ struct SharedState {
     playback_message: Arc<Mutex<Option<String>>>,
     sleep_deadline: Arc<Mutex<Option<Instant>>>,
     shutdown: Arc<AtomicBool>,
+    hub: Mutex<EventHub>,
+    stats: DaemonStats,
+    endpoint: Endpoint,
+    token: String,
+}
+
+/// Subscribed connections and the state they were last told about.
+#[derive(Default)]
+struct EventHub {
+    subscribers: Vec<(u64, Sender<ServerFrame>)>,
+    last: Option<Watched>,
+}
+
+#[derive(Default)]
+struct DaemonStats {
+    connections: AtomicU64,
+    requests: AtomicU64,
+    status_requests: AtomicU64,
+    events_sent: AtomicU64,
+}
+
+/// The parts of the state subscribers are told about, cheap to compare.
+#[derive(Clone, Debug, PartialEq)]
+struct Watched {
+    current_id: Option<String>,
+    queue_ids: Vec<String>,
+    position: (u64, u64, bool),
+    settings: PlayerSettings,
+    devices: Vec<(String, bool)>,
+    message: Option<String>,
 }
 
 pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
@@ -134,6 +260,12 @@ pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
     let volume = Arc::new(Mutex::new(1.0f32));
     let devices = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
     let playback_message = Arc::new(Mutex::new(None::<String>));
+
+    // claim the per-user endpoint before anything can talk to us, then publish a token
+    let endpoint = Endpoint::current()?;
+    let listener = endpoint.listen()?;
+    let token = ipc::write_new_token(&endpoint.token_file)?;
+
     let state = SharedState {
         paths: paths.clone(),
         core,
@@ -151,6 +283,10 @@ pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
         playback_message,
         sleep_deadline: Arc::new(Mutex::new(None)),
         shutdown: Arc::new(AtomicBool::new(false)),
+        hub: Mutex::new(EventHub::default()),
+        stats: DaemonStats::default(),
+        endpoint,
+        token,
     };
     let state = Arc::new(state);
 
@@ -164,56 +300,47 @@ pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
     );
     state.pb_tx.send(PlaybackCommand::ListDevices).ok();
     start_runtime_monitor(state.clone());
+    start_event_watcher(state.clone());
 
-    let addr = state.cfg.lock().unwrap().daemon_addr.clone();
-    let listener =
-        TcpListener::bind(&addr).with_context(|| format!("Could not bind daemon on {}", addr))?;
-    listener
-        .set_nonblocking(true)
-        .context("Could not switch daemon socket to non-blocking mode")?;
-
-    while !state.shutdown.load(Ordering::Relaxed) {
+    let mut next_connection = 0u64;
+    let result = loop {
+        if state.shutdown.load(Ordering::Relaxed) {
+            break Ok(());
+        }
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok(stream) => {
+                next_connection += 1;
+                let id = next_connection;
                 let state = state.clone();
                 thread::spawn(move || {
-                    let _ = handle_client(stream, &state);
+                    let _ = handle_connection(stream, id, &state);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => break Err(err.into()),
         }
-    }
+    };
 
-    Ok(())
+    // release the endpoint first, so once clients stop reaching us a new daemon can start
+    drop(listener); // also removes the socket file on Unix
+    let _ = std::fs::remove_file(&state.endpoint.token_file);
+    result
 }
 
-pub fn send_request(addr: &str, request: &RpcRequest) -> Result<RpcResponse> {
-    let mut stream =
-        TcpStream::connect(addr).with_context(|| format!("Could not connect to {}", addr))?;
-    stream
-        .set_nodelay(true)
-        .context("Could not enable TCP_NODELAY")?;
-    stream
-        .set_read_timeout(Some(RPC_IO_TIMEOUT))
-        .context("Could not set RPC read timeout")?;
-    stream
-        .set_write_timeout(Some(RPC_IO_TIMEOUT))
-        .context("Could not set RPC write timeout")?;
-    stream.write_all(serde_json::to_string(request)?.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
-
-    let mut line = String::new();
-    let bytes = BufReader::new(stream).read_line(&mut line)?;
-    if bytes == 0 || line.trim().is_empty() {
-        return Err(anyhow!(
-            "Daemon closed the connection without sending a response"
-        ));
-    }
-    let response = serde_json::from_str::<RpcResponse>(&line)?;
+/// One-shot request, used by the CLI: connect, authenticate, send one request, read its
+/// response, disconnect. Fails if the daemon isn't running or doesn't answer in time.
+pub fn send_request(request: &RpcRequest) -> Result<RpcResponse> {
+    let request = request.clone();
+    let (tx, rx) = mpsc::channel();
+    // the pipe/socket API has no read timeout, so bound the whole exchange instead
+    thread::spawn(move || {
+        let _ = tx.send(one_shot(request));
+    });
+    let response = rx
+        .recv_timeout(RPC_IO_TIMEOUT)
+        .map_err(|_| anyhow!("Daemon did not answer within {}s", RPC_IO_TIMEOUT.as_secs()))??;
     if response.ok {
         Ok(response)
     } else {
@@ -221,11 +348,97 @@ pub fn send_request(addr: &str, request: &RpcRequest) -> Result<RpcResponse> {
     }
 }
 
-pub fn ensure_daemon(paths: &AppPaths) -> Result<()> {
-    let cfg = AppConfig::load(paths)?;
-    if send_request(&cfg.daemon_addr, &RpcRequest::Ping).is_ok() {
+fn one_shot(request: RpcRequest) -> Result<RpcResponse> {
+    let mut conn = Endpoint::current()?.connect()?;
+    ipc::write_frame(&mut conn.writer, &ClientFrame { id: 1, request })?;
+    loop {
+        match ipc::read_frame::<_, ServerFrame>(&mut conn.reader)? {
+            Some(ServerFrame::Response { id: 1, response }) => return Ok(response),
+            Some(_) => continue,
+            None => {
+                return Err(anyhow!(
+                    "Daemon closed the connection without sending a response"
+                ))
+            }
+        }
+    }
+}
+
+/// A persistent, authenticated connection: requests from any thread, events and the
+/// connection closing delivered to `on_signal` from a reader thread.
+pub struct DaemonClient {
+    writer: Mutex<SharedStream>,
+    pending: Arc<Mutex<HashMap<u64, Sender<RpcResponse>>>>,
+    next_id: AtomicU64,
+}
+
+/// What a [`DaemonClient`]'s reader thread reports.
+#[allow(clippy::large_enum_variant)] // handed over once, never stored
+pub enum ClientSignal {
+    Event(DaemonEvent),
+    /// The daemon went away; the client must reconnect.
+    Closed,
+}
+
+impl DaemonClient {
+    pub fn connect(on_signal: impl Fn(ClientSignal) + Send + 'static) -> Result<Self> {
+        let conn = Endpoint::current()?.connect()?;
+        let pending: Arc<Mutex<HashMap<u64, Sender<RpcResponse>>>> = Arc::default();
+        let pending_bg = pending.clone();
+        let mut reader = conn.reader;
+        thread::spawn(move || {
+            while let Ok(Some(frame)) = ipc::read_frame::<_, ServerFrame>(&mut reader) {
+                match frame {
+                    ServerFrame::Response { id, response } => {
+                        if let Some(tx) = pending_bg.lock().unwrap().remove(&id) {
+                            let _ = tx.send(response);
+                        }
+                    }
+                    ServerFrame::Event { event } => on_signal(ClientSignal::Event(event)),
+                }
+            }
+            pending_bg.lock().unwrap().clear(); // wakes any waiting request with an error
+            on_signal(ClientSignal::Closed);
+        });
+        Ok(Self {
+            writer: Mutex::new(conn.writer),
+            pending,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    pub fn request(&self, request: &RpcRequest) -> Result<RpcResponse> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let sent = ipc::write_frame(
+            &mut *self.writer.lock().unwrap(),
+            &ClientFrame {
+                id,
+                request: request.clone(),
+            },
+        );
+        if let Err(err) = sent {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(err);
+        }
+        let response = rx.recv_timeout(RPC_IO_TIMEOUT).map_err(|_| {
+            self.pending.lock().unwrap().remove(&id);
+            anyhow!("Daemon disconnected or did not answer")
+        })?;
+        if response.ok {
+            Ok(response)
+        } else {
+            Err(anyhow!(response.message))
+        }
+    }
+}
+
+pub fn ensure_daemon(_paths: &AppPaths) -> Result<()> {
+    if send_request(&RpcRequest::Ping).is_ok() {
         return Ok(());
     }
+    stop_legacy_tcp_daemon();
 
     let exe = std::env::current_exe().context("Could not resolve current executable")?;
     let mut cmd = Command::new(exe);
@@ -245,7 +458,7 @@ pub fn ensure_daemon(paths: &AppPaths) -> Result<()> {
 
     for _ in 0..30 {
         thread::sleep(Duration::from_millis(150));
-        if send_request(&cfg.daemon_addr, &RpcRequest::Ping).is_ok() {
+        if send_request(&RpcRequest::Ping).is_ok() {
             return Ok(());
         }
     }
@@ -253,11 +466,25 @@ pub fn ensure_daemon(paths: &AppPaths) -> Result<()> {
     Err(anyhow!("Daemon did not become ready in time"))
 }
 
-pub fn shutdown_and_wait(addr: &str, timeout: Duration) -> Result<()> {
-    match send_request(addr, &RpcRequest::Shutdown) {
+/// A daemon from before the v2 protocol still listens on TCP and would keep playing
+/// next to the new one. Ask it to quit (best effort, at most a fraction of a second).
+fn stop_legacy_tcp_daemon() {
+    use std::net::{SocketAddr, TcpStream};
+    let Ok(addr) = LEGACY_TCP_ADDR.parse::<SocketAddr>() else {
+        return;
+    };
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.write_all(b"{\"kind\":\"shutdown\"}\n");
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+
+pub fn shutdown_and_wait(timeout: Duration) -> Result<()> {
+    match send_request(&RpcRequest::Shutdown) {
         Ok(_) => {}
         Err(err) => {
-            if send_request(addr, &RpcRequest::Ping).is_err() {
+            if send_request(&RpcRequest::Ping).is_err() {
                 return Ok(());
             }
             return Err(err);
@@ -266,7 +493,7 @@ pub fn shutdown_and_wait(addr: &str, timeout: Duration) -> Result<()> {
 
     let deadline = Instant::now() + timeout;
     loop {
-        if send_request(addr, &RpcRequest::Ping).is_err() {
+        if send_request(&RpcRequest::Ping).is_err() {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -276,57 +503,301 @@ pub fn shutdown_and_wait(addr: &str, timeout: Duration) -> Result<()> {
     }
 }
 
-fn handle_client(mut stream: TcpStream, state: &Arc<SharedState>) -> Result<()> {
-    stream
-        .set_read_timeout(Some(RPC_IO_TIMEOUT))
-        .context("Could not set client read timeout")?;
-    stream
-        .set_write_timeout(Some(RPC_IO_TIMEOUT))
-        .context("Could not set client write timeout")?;
+/// Where the daemon listens, for status output.
+pub fn endpoint_description() -> String {
+    Endpoint::current()
+        .map(|e| e.describe())
+        .unwrap_or_else(|err| format!("unavailable ({err})"))
+}
 
-    let mut line = String::new();
-    match BufReader::new(stream.try_clone()?).read_line(&mut line) {
-        Ok(0) => return Ok(()),
-        Ok(_) => {}
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            return Ok(());
-        }
-        Err(err) => return Err(err.into()),
-    }
+fn handle_connection(stream: Stream, conn_id: u64, state: &Arc<SharedState>) -> Result<()> {
+    state.endpoint.check_peer(&stream)?;
+    let mut send = SharedStream::new(stream);
+    let mut reader = BufReader::new(send.clone());
 
-    if line.trim().is_empty() {
-        return Ok(());
-    }
-
-    let request = serde_json::from_str::<RpcRequest>(&line)?;
-    let mut response = match apply_request(request.clone(), state) {
-        Ok(message) => RpcResponse {
-            ok: true,
-            message,
-            status: Some(status_snapshot(state)),
-            lyrics: None,
-        },
-        Err(err) => RpcResponse {
-            ok: false,
-            message: err.to_string(),
-            status: Some(status_snapshot(state)),
-            lyrics: None,
-        },
+    let hello = ipc::read_frame::<_, Hello>(&mut reader).ok().flatten();
+    let refusal = match &hello {
+        None => Some("expected a hello frame".to_string()),
+        Some(h) if h.version != PROTOCOL_VERSION => Some(format!(
+            "unsupported protocol version {} (daemon speaks {})",
+            h.version, PROTOCOL_VERSION
+        )),
+        Some(h) if !ipc::tokens_match(&state.token, &h.token) => Some("bad token".to_string()),
+        Some(_) => None,
     };
+    ipc::write_frame(
+        &mut send,
+        &HelloReply {
+            ok: refusal.is_none(),
+            version: PROTOCOL_VERSION,
+            message: refusal.clone().unwrap_or_else(|| "welcome".to_string()),
+        },
+    )?;
+    if let Some(reason) = refusal {
+        return Err(anyhow!("refused connection: {reason}"));
+    }
+    state.stats.connections.fetch_add(1, Ordering::Relaxed);
 
-    if let RpcRequest::Lyrics { .. } = &request {
-        response.lyrics = apply_lyrics_request(&request, state).ok().flatten();
+    // one writer thread per connection, fed by responses and (once subscribed) events
+    let (tx, rx) = mpsc::channel::<ServerFrame>();
+    let writer = thread::spawn(move || {
+        for frame in rx {
+            if ipc::write_frame(&mut send, &frame).is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Ok(Some(frame)) = ipc::read_frame::<_, ClientFrame>(&mut reader) {
+        let subscribe = matches!(frame.request, RpcRequest::Subscribe);
+        let response = respond(frame.request, state);
+        if tx
+            .send(ServerFrame::Response {
+                id: frame.id,
+                response,
+            })
+            .is_err()
+        {
+            break;
+        }
+        if subscribe {
+            subscribe_connection(state, conn_id, tx.clone());
+        } else {
+            publish_changes(state);
+        }
     }
 
-    stream.write_all(serde_json::to_string(&response)?.as_bytes())?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+    state
+        .hub
+        .lock()
+        .unwrap()
+        .subscribers
+        .retain(|(id, _)| *id != conn_id);
+    drop(tx);
+    let _ = writer.join();
     Ok(())
+}
+
+fn respond(request: RpcRequest, state: &Arc<SharedState>) -> RpcResponse {
+    state.stats.requests.fetch_add(1, Ordering::Relaxed);
+    let wants_status = matches!(request, RpcRequest::Status);
+    if wants_status {
+        state.stats.status_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    let result = apply_request(request.clone(), state);
+    let ok = result.is_ok();
+    let message = match result {
+        Ok(message) => message,
+        Err(err) => err.to_string(),
+    };
+    let lyrics = if matches!(request, RpcRequest::Lyrics { .. }) {
+        apply_lyrics_request(&request, state).ok().flatten()
+    } else {
+        None
+    };
+    RpcResponse {
+        ok,
+        message,
+        // only Status carries the full state now; subscribers get it as events
+        status: wants_status.then(|| status_snapshot(state)),
+        lyrics,
+    }
+}
+
+/// Registers a connection for events. Existing subscribers are brought up to date first,
+/// so everyone's view (and the queue diff baseline) matches the snapshot sent here.
+fn subscribe_connection(state: &Arc<SharedState>, conn_id: u64, tx: Sender<ServerFrame>) {
+    let status = status_snapshot(state);
+    let watched = Watched::from_status(&status);
+    let mut hub = state.hub.lock().unwrap();
+    let known: HashMap<&str, &Track> = status
+        .current
+        .iter()
+        .chain(status.queue.iter())
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    let events = diff_events(hub.last.as_ref(), &watched, |id| {
+        known.get(id).map(|t| (*t).clone())
+    });
+    broadcast(&mut hub, &state.stats, events);
+    hub.last = Some(watched);
+    if tx
+        .send(ServerFrame::Event {
+            event: DaemonEvent::Snapshot {
+                status: Box::new(status),
+            },
+        })
+        .is_ok()
+    {
+        state.stats.events_sent.fetch_add(1, Ordering::Relaxed);
+        hub.subscribers.push((conn_id, tx));
+    }
+}
+
+fn broadcast(hub: &mut EventHub, stats: &DaemonStats, events: Vec<DaemonEvent>) {
+    if events.is_empty() {
+        return;
+    }
+    hub.subscribers.retain(|(_, tx)| {
+        events.iter().all(|event| {
+            tx.send(ServerFrame::Event {
+                event: event.clone(),
+            })
+            .is_ok()
+        })
+    });
+    stats.events_sent.fetch_add(
+        (events.len() * hub.subscribers.len()) as u64,
+        Ordering::Relaxed,
+    );
+}
+
+/// Pushes state changes to subscribers. Runs inside the daemon, so watching costs no
+/// IPC; clients never have to poll.
+fn start_event_watcher(state: Arc<SharedState>) {
+    thread::spawn(move || {
+        while !state.shutdown.load(Ordering::Relaxed) {
+            publish_changes(&state);
+            thread::sleep(WATCH_INTERVAL);
+        }
+    });
+}
+
+/// Sends subscribers whatever changed since they were last told. Called by the watcher,
+/// and right after each request so changes it made directly go out without waiting.
+fn publish_changes(state: &Arc<SharedState>) {
+    let mut hub = state.hub.lock().unwrap();
+    if hub.subscribers.is_empty() {
+        hub.last = None;
+        return;
+    }
+    let watched = watch_state(state);
+    let events = diff_events(hub.last.as_ref(), &watched, |id| state.core.track(id));
+    broadcast(&mut hub, &state.stats, events);
+    hub.last = Some(watched);
+}
+
+impl Watched {
+    fn from_status(status: &PlayerStatus) -> Self {
+        Self {
+            current_id: status.current.as_ref().map(|t| t.id.clone()),
+            queue_ids: status.queue.iter().map(|t| t.id.clone()).collect(),
+            position: (
+                status.position_secs,
+                status.duration_secs,
+                status.is_playing,
+            ),
+            settings: settings_of(status),
+            devices: status.devices.clone(),
+            message: status.playback_message.clone(),
+        }
+    }
+}
+
+fn settings_of(status: &PlayerStatus) -> PlayerSettings {
+    PlayerSettings {
+        autoplay: status.autoplay,
+        repeat_mode: status.repeat_mode,
+        shuffle_on: status.shuffle_on,
+        volume: status.volume,
+        sleep_remaining_secs: status.sleep_remaining_secs,
+        lyrics_cached: status.lyrics_cached,
+    }
+}
+
+/// Like [`status_snapshot`] but without cloning every queued track.
+fn watch_state(state: &Arc<SharedState>) -> Watched {
+    let (position_secs, mut duration_secs, is_playing) =
+        (*state.position.lock().unwrap()).unwrap_or((0, 0, false));
+    let current_id = state.core.cur_id();
+    if duration_secs == 0 {
+        duration_secs = current_id
+            .as_ref()
+            .and_then(|id| state.core.track(id))
+            .and_then(|track| track.dur)
+            .unwrap_or(0);
+    }
+    Watched {
+        current_id,
+        queue_ids: state.core.q_ids(),
+        position: (position_secs, duration_secs, is_playing),
+        settings: PlayerSettings {
+            autoplay: state.cfg.lock().unwrap().autoplay,
+            repeat_mode: *state.repeat_mode.lock().unwrap(),
+            shuffle_on: *state.shuffle_on.lock().unwrap(),
+            volume: *state.volume.lock().unwrap(),
+            sleep_remaining_secs: state
+                .sleep_deadline
+                .lock()
+                .unwrap()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_secs()),
+            lyrics_cached: state.current_lyrics.lock().unwrap().is_some(),
+        },
+        devices: state.devices.lock().unwrap().clone(),
+        message: state.playback_message.lock().unwrap().clone(),
+    }
+}
+
+/// The events that turn a subscriber's view `prev` into `next`. With no `prev` (nobody
+/// was subscribed) nothing is sent: new subscribers get a snapshot instead.
+fn diff_events(
+    prev: Option<&Watched>,
+    next: &Watched,
+    lookup: impl Fn(&str) -> Option<Track>,
+) -> Vec<DaemonEvent> {
+    let Some(prev) = prev else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    if prev.current_id != next.current_id {
+        events.push(DaemonEvent::Track {
+            current: next.current_id.as_deref().and_then(&lookup),
+        });
+    }
+    if prev.queue_ids != next.queue_ids {
+        // subscribers already hold every track that was queued or current before
+        let known: HashSet<&str> = prev
+            .queue_ids
+            .iter()
+            .map(String::as_str)
+            .chain(prev.current_id.as_deref())
+            .collect();
+        let mut sent = HashSet::new();
+        let added = next
+            .queue_ids
+            .iter()
+            .filter(|id| !known.contains(id.as_str()) && sent.insert(id.as_str()))
+            .filter_map(|id| lookup(id))
+            .collect();
+        events.push(DaemonEvent::Queue {
+            ids: next.queue_ids.clone(),
+            added,
+        });
+    }
+    if prev.position != next.position {
+        let (position_secs, duration_secs, is_playing) = next.position;
+        events.push(DaemonEvent::Position {
+            position_secs,
+            duration_secs,
+            is_playing,
+        });
+    }
+    if prev.settings != next.settings {
+        events.push(DaemonEvent::Settings {
+            settings: next.settings.clone(),
+        });
+    }
+    if prev.devices != next.devices {
+        events.push(DaemonEvent::Devices {
+            devices: next.devices.clone(),
+        });
+    }
+    if prev.message != next.message {
+        events.push(DaemonEvent::Message {
+            text: next.message.clone(),
+        });
+    }
+    events
 }
 
 fn apply_request(request: RpcRequest, state: &Arc<SharedState>) -> Result<String> {
@@ -481,6 +952,20 @@ fn apply_request(request: RpcRequest, state: &Arc<SharedState>) -> Result<String
             state.shutdown.store(true, Ordering::Relaxed);
             state.pb_tx.send(PlaybackCommand::Quit)?;
             Ok("daemon shutting down".to_string())
+        }
+        // the snapshot itself is sent by handle_connection once this response is queued
+        RpcRequest::Subscribe => Ok("subscribed".to_string()),
+        RpcRequest::Stats => {
+            let stats = &state.stats;
+            let subscribers = state.hub.lock().unwrap().subscribers.len();
+            Ok(serde_json::json!({
+                "connections": stats.connections.load(Ordering::Relaxed),
+                "requests": stats.requests.load(Ordering::Relaxed),
+                "status_requests": stats.status_requests.load(Ordering::Relaxed),
+                "events_sent": stats.events_sent.load(Ordering::Relaxed),
+                "subscribers": subscribers,
+            })
+            .to_string())
         }
     }
 }
@@ -740,4 +1225,151 @@ fn apply_lyrics_request(
     let doc = state.lyrics.lookup_track(&track)?;
     *state.current_lyrics.lock().unwrap() = doc.clone();
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn track(id: &str) -> Track {
+        Track::new_local(
+            id.into(),
+            PathBuf::from(format!("{id}.mp3")),
+            id.into(),
+            None,
+            Some(30),
+        )
+    }
+
+    fn settings() -> PlayerSettings {
+        PlayerSettings {
+            autoplay: false,
+            repeat_mode: RepeatMode::Off,
+            shuffle_on: false,
+            volume: 1.0,
+            sleep_remaining_secs: None,
+            lyrics_cached: false,
+        }
+    }
+
+    fn watched(current: Option<&str>, queue: &[&str]) -> Watched {
+        Watched {
+            current_id: current.map(String::from),
+            queue_ids: queue.iter().map(|s| s.to_string()).collect(),
+            position: (0, 30, true),
+            settings: settings(),
+            devices: vec![("Speakers".into(), true)],
+            message: None,
+        }
+    }
+
+    fn lookup(id: &str) -> Option<Track> {
+        Some(track(id))
+    }
+
+    fn kinds(events: &[DaemonEvent]) -> Vec<&'static str> {
+        events
+            .iter()
+            .map(|e| match e {
+                DaemonEvent::Snapshot { .. } => "snapshot",
+                DaemonEvent::Track { .. } => "track",
+                DaemonEvent::Position { .. } => "position",
+                DaemonEvent::Queue { .. } => "queue",
+                DaemonEvent::Settings { .. } => "settings",
+                DaemonEvent::Devices { .. } => "devices",
+                DaemonEvent::Message { .. } => "message",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nothing_changed_sends_nothing() {
+        let a = watched(Some("a"), &["b", "c"]);
+        assert!(diff_events(Some(&a), &a.clone(), lookup).is_empty());
+    }
+
+    #[test]
+    fn no_baseline_sends_nothing() {
+        // without subscribers there is no baseline; newcomers get a snapshot instead
+        assert!(diff_events(None, &watched(Some("a"), &[]), lookup).is_empty());
+    }
+
+    #[test]
+    fn next_sends_track_and_an_id_only_queue_diff() {
+        let before = watched(Some("a"), &["b", "c"]);
+        let after = watched(Some("b"), &["c"]);
+        let events = diff_events(Some(&before), &after, lookup);
+        assert_eq!(kinds(&events), ["track", "queue"]);
+        match &events[0] {
+            DaemonEvent::Track { current } => assert_eq!(current.as_ref().unwrap().id, "b"),
+            _ => unreachable!(),
+        }
+        match &events[1] {
+            DaemonEvent::Queue { ids, added } => {
+                assert_eq!(ids, &["c"]);
+                assert!(
+                    added.is_empty(),
+                    "c was already known, so no track is re-sent"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn queue_diff_carries_only_new_tracks_once() {
+        let before = watched(Some("a"), &["b"]);
+        let after = watched(Some("a"), &["b", "x", "a", "x"]);
+        let events = diff_events(Some(&before), &after, lookup);
+        match &events[..] {
+            [DaemonEvent::Queue { ids, added }] => {
+                assert_eq!(ids.len(), 4);
+                let added: Vec<_> = added.iter().map(|t| t.id.as_str()).collect();
+                assert_eq!(added, ["x"], "a is current, b was queued, x is sent once");
+            }
+            other => panic!("unexpected events: {:?}", kinds(other)),
+        }
+    }
+
+    #[test]
+    fn position_settings_devices_and_message_each_get_an_event() {
+        let before = watched(Some("a"), &[]);
+        let mut after = before.clone();
+        after.position = (1, 30, true);
+        after.settings.volume = 0.5;
+        after.devices.push(("Headphones".into(), false));
+        after.message = Some("Playback started".into());
+        assert_eq!(
+            kinds(&diff_events(Some(&before), &after, lookup)),
+            ["position", "settings", "devices", "message"]
+        );
+    }
+
+    #[test]
+    fn wire_format_matches_the_protocol_doc() {
+        let frame = ClientFrame {
+            id: 7,
+            request: RpcRequest::SkipForward { secs: 10 },
+        };
+        assert_eq!(
+            serde_json::to_value(&frame).unwrap(),
+            serde_json::json!({"id": 7, "request": {"kind": "skip_forward", "secs": 10}})
+        );
+        let event = ServerFrame::Event {
+            event: DaemonEvent::Position {
+                position_secs: 3,
+                duration_secs: 30,
+                is_playing: true,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({"type": "event", "event": {"event": "position",
+                "position_secs": 3, "duration_secs": 30, "is_playing": true}})
+        );
+        let subscribe: ClientFrame =
+            serde_json::from_str(r#"{"id":1,"request":{"kind":"subscribe"}}"#).unwrap();
+        assert!(matches!(subscribe.request, RpcRequest::Subscribe));
+    }
 }
