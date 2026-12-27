@@ -74,7 +74,7 @@ After that only changes are sent:
 | `devices` | `devices` (`[name, is_current]` pairs) | the output device list changes |
 | `message` | `text` (string or null) | the playback message changes |
 
-The daemon compares its own state every 40 ms and only writes when something changed, so
+The daemon compares its own state after each request and every 40 ms, and only writes when something changed, so
 an idle subscriber costs no traffic and the daemon sees no requests from it. A client that
 gets a `queue` id it can't resolve should send one `status` request and rebuild from that.
 
@@ -82,6 +82,16 @@ gets a `queue` id it can't resolve should send one `status` request and rebuild 
 
 CLI commands connect, do the handshake, send a single request with `id` 1, read frames
 until the matching response, and disconnect. The whole exchange is bounded by 30 s.
+
+## Edge cases
+
+- **Several clients:** any number can subscribe at once; each gets its own snapshot.
+- **Slow client:** every connection has its own writer thread and queue, so a stalled client
+  never holds up the daemon or other clients. Its queue isn't bounded; it catches up when it
+  reads again.
+- **Client disconnects:** its subscription is removed.
+- **Daemon crash:** the next daemon finds the leftover socket, sees that nothing answers on
+  it, and replaces it and the token.
 
 ## Diagnostics
 
