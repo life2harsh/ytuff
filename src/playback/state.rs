@@ -207,7 +207,12 @@ pub(crate) enum Event {
     SetAutoplay(bool),
     ToggleRepeat,
     ToggleShuffle,
-    Tick { now: Instant, sink_empty: bool, available_devices: Option<Vec<String>> },
+    Tick {
+        now: Instant,
+        sink_empty: bool,
+        available_devices: Option<Vec<String>>,
+        stream_alive: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +326,7 @@ impl PlayerState {
     pub(crate) fn sync_output_on_wake(
         &mut self,
         available_devices: &[String],
+        stream_alive: bool,
         now: Instant,
         core: &Core,
     ) -> Vec<Effect> {
@@ -345,7 +351,12 @@ impl PlayerState {
             &mut self.missing_device_since,
             now,
         );
-        if missing || (!available_devices.is_empty() && self.missing_device_since.is_some()) {
+        // Device name presence alone is insufficient after sleep/unplug-replug:
+        // if the old OutputStream died while unplugged, rebuild even for the same name.
+        if missing
+            || (!available_devices.is_empty()
+                && (self.missing_device_since.is_some() || !stream_alive))
+        {
             self.missing_device_since = None;
             let previous_device = self.current_device_name.clone();
             let (saved_pos, was_playing) = self.begin_output_rebuild(now, core);
@@ -414,9 +425,19 @@ impl PlayerState {
                 effects.push(Effect::Message(self.repeat_mode.label().to_string()));
             }
             Event::ToggleShuffle => self.handle_toggle_shuffle(core, &mut effects),
-            Event::Tick { now, sink_empty, available_devices } => {
-                self.handle_tick(now, sink_empty, available_devices, core, &mut effects)
-            }
+            Event::Tick {
+                now,
+                sink_empty,
+                available_devices,
+                stream_alive,
+            } => self.handle_tick(
+                now,
+                sink_empty,
+                available_devices,
+                stream_alive,
+                core,
+                &mut effects,
+            ),
         }
         effects
     }
@@ -556,6 +577,7 @@ impl PlayerState {
         self.playback_start = None;
         self.last_finished_track_id = None;
         self.empty_sink_since = None;
+        self.waiting_for_output_recovery = false;
         self.has_sink = false;
         effects.push(Effect::DropSink);
 
@@ -625,6 +647,7 @@ impl PlayerState {
         match result {
             Ok(duration) => {
                 self.last_finished_track_id = None;
+                self.waiting_for_output_recovery = false;
                 self.current_duration = duration;
                 self.current_file_path = core
                     .track(&id)
@@ -656,10 +679,16 @@ impl PlayerState {
             }
             Err(err) => {
                 self.last_finished_track_id = None;
+                self.waiting_for_output_recovery = false;
                 if !preserve_existing_on_error {
                     self.has_sink = false;
                     self.playback_start = None;
+                    self.is_paused = true;
                     effects.push(Effect::DropSink);
+                } else if !self.has_sink || self.playback_start.is_none() {
+                    // When an offline Resume (or Seek with no active sink) fails, revert to
+                    // paused so `r` (`Resume`) can retry and the idle loop can sleep again.
+                    self.is_paused = true;
                 }
                 effects.push(Effect::Message(err));
             }
@@ -834,12 +863,16 @@ impl PlayerState {
         now: Instant,
         sink_empty: bool,
         available_devices: Option<Vec<String>>,
+        stream_alive: bool,
         core: &Core,
         effects: &mut Vec<Effect>,
     ) {
         let current_pos = self.position_at(now);
-        let effective_empty =
-            self.has_sink && !self.is_paused && self.missing_device_since.is_none() && sink_empty;
+        let effective_empty = self.has_sink
+            && !self.is_paused
+            && self.missing_device_since.is_none()
+            && stream_alive
+            && sink_empty;
         let mut playback_finished = playback_completion_confirmed(
             effective_empty,
             current_pos,
@@ -851,14 +884,17 @@ impl PlayerState {
             self.elapsed_before_pause = self.current_duration;
         }
 
+        let dead_stream = self.has_stream_handle && !stream_alive;
         if let Some(devices) = available_devices {
-            if output_recovery_needed(
+            let device_lost = output_recovery_needed(
                 self.has_stream_handle,
                 self.current_device_name.as_deref(),
                 &devices,
                 &mut self.missing_device_since,
                 now,
-            ) {
+            );
+            if device_lost || (dead_stream && !devices.is_empty()) {
+                self.missing_device_since = None;
                 let previous_device_name = self.current_device_name.clone();
                 let (saved_position, was_playing) = self.begin_output_rebuild(now, core);
                 effects.push(Effect::RecoverOutput {
@@ -867,15 +903,20 @@ impl PlayerState {
                     was_playing,
                 });
                 playback_finished = false;
-            } else if self.waiting_for_output_recovery
-                && !self.has_sink
-                && self.preparing_track_id.is_none()
-                && self.has_restore_target(core)
-                && self.last_finished_track_id.is_none()
-            {
-                effects.push(Effect::RetryOutputRestore);
-            } else {
-                self.waiting_for_output_recovery = false;
+            } else if self.missing_device_since.is_none() && stream_alive {
+                // Only retry restoring onto the existing stream when its device is actually
+                // present and alive; otherwise a deferred seek in the grace period would try
+                // to open/seek a sink on the dead stream and block in Sink::try_seek.
+                if self.waiting_for_output_recovery
+                    && !self.has_sink
+                    && self.preparing_track_id.is_none()
+                    && self.has_restore_target(core)
+                    && self.last_finished_track_id.is_none()
+                {
+                    effects.push(Effect::RetryOutputRestore);
+                } else {
+                    self.waiting_for_output_recovery = false;
+                }
             }
         }
 
@@ -1118,6 +1159,7 @@ mod tests {
                 now: now + Duration::from_secs(10),
                 sink_empty: true,
                 available_devices: None,
+                stream_alive: true,
             },
             &core,
         );
@@ -1221,6 +1263,7 @@ mod tests {
                 now: now + Duration::from_secs(20),
                 sink_empty: true,
                 available_devices: None,
+                stream_alive: true,
             },
             &core,
         );
@@ -1245,6 +1288,7 @@ mod tests {
                 now: t_lost,
                 sink_empty: false,
                 available_devices: Some(vec!["Speakers".to_string()]),
+                stream_alive: true,
             },
             &core,
         );
@@ -1257,6 +1301,7 @@ mod tests {
                 now: t_recover,
                 sink_empty: false,
                 available_devices: Some(vec!["Speakers".to_string()]),
+                stream_alive: true,
             },
             &core,
         );
@@ -1300,6 +1345,7 @@ mod tests {
                 now: t_switch + Duration::from_millis(750),
                 sink_empty: false,
                 available_devices: Some(vec!["Speakers".to_string()]),
+                stream_alive: false,
             },
             &core,
         );
@@ -1335,7 +1381,12 @@ mod tests {
         assert!(!state.needs_polling());
 
         // Another device exists when unplugged while paused -> recover immediately on wake.
-        let wake = state.sync_output_on_wake(&["Speakers".to_string()], now + Duration::from_secs(30), &core);
+        let wake = state.sync_output_on_wake(
+            &["Speakers".to_string()],
+            false,
+            now + Duration::from_secs(30),
+            &core,
+        );
         assert_eq!(
             wake,
             vec![Effect::RecoverOutput {
@@ -1350,7 +1401,7 @@ mod tests {
 
         // If only device disappeared (empty listing), wake does not switch immediately,
         // and defer_sink_seek keeps the target position without calling try_seek on a dead sink.
-        let empty_wake = state.sync_output_on_wake(&[], now + Duration::from_secs(35), &core);
+        let empty_wake = state.sync_output_on_wake(&[], false, now + Duration::from_secs(35), &core);
         assert!(empty_wake.is_empty());
         assert!(state.missing_device_since.is_some());
         assert!(state.needs_polling());
@@ -1369,7 +1420,12 @@ mod tests {
         let now = Instant::now();
 
         assert!(!state.needs_polling());
-        let wake = state.sync_output_on_wake(&["Speakers".to_string()], now + Duration::from_secs(10), &core);
+        let wake = state.sync_output_on_wake(
+            &["Speakers".to_string()],
+            false,
+            now + Duration::from_secs(10),
+            &core,
+        );
         assert_eq!(
             wake,
             vec![Effect::RecoverOutput {
@@ -1401,7 +1457,7 @@ mod tests {
         state.apply(Event::Pause(now + Duration::from_secs(15)), &core);
 
         let t_resume = now + Duration::from_secs(20);
-        assert!(state.sync_output_on_wake(&[], t_resume, &core).is_empty());
+        assert!(state.sync_output_on_wake(&[], true, t_resume, &core).is_empty());
         state.apply(Event::Resume(t_resume), &core);
         assert!(!state.is_paused);
 
@@ -1411,6 +1467,7 @@ mod tests {
                 now: t_lost,
                 sink_empty: false,
                 available_devices: Some(vec![]),
+                stream_alive: false,
             },
             &core,
         );
@@ -1431,6 +1488,7 @@ mod tests {
                 now: t_replug,
                 sink_empty: false,
                 available_devices: Some(vec!["Speakers".to_string()]),
+                stream_alive: false,
             },
             &core,
         );
@@ -1459,7 +1517,7 @@ mod tests {
         state.apply(Event::Pause(now + Duration::from_secs(10)), &core);
 
         let t_resume = now + Duration::from_secs(12);
-        let wake = state.sync_output_on_wake(&[], t_resume, &core);
+        let wake = state.sync_output_on_wake(&[], true, t_resume, &core);
         assert!(wake.is_empty());
         let resume_effects = state.apply(Event::Resume(t_resume), &core);
         assert_eq!(resume_effects, vec![Effect::PlaySink]);
@@ -1470,6 +1528,7 @@ mod tests {
                 now: t_resume + Duration::from_millis(750),
                 sink_empty: false,
                 available_devices: Some(vec!["Speakers".to_string(), "Headphones".to_string()]),
+                stream_alive: true,
             },
             &core,
         );
@@ -1491,6 +1550,7 @@ mod tests {
                 now: now + Duration::from_secs(10),
                 sink_empty: true,
                 available_devices: None,
+                stream_alive: true,
             },
             &core,
         );
@@ -1502,5 +1562,214 @@ mod tests {
         // Subsequent device check when already finished must not restart the finished track.
         let (_pos, was_playing) = state.begin_output_rebuild(now + Duration::from_secs(20), &core);
         assert!(!was_playing);
+    }
+
+    #[test]
+    fn unplug_only_device_seek_does_not_restore_dead_stream_during_grace() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        let t_unplug = now + Duration::from_secs(10);
+        assert!(state
+            .sync_output_on_wake(&[], false, t_unplug, &core)
+            .is_empty());
+        assert_eq!(state.missing_device_since, Some(t_unplug));
+
+        state.defer_sink_seek(45, false, &core);
+        assert!(!state.has_sink);
+        assert_eq!(state.elapsed_before_pause, 45);
+        assert!(state.waiting_for_output_recovery);
+
+        // Next tick within the grace period must not restore onto the dead stream or drop recovery.
+        let grace_tick = state.apply(
+            Event::Tick {
+                now: t_unplug + Duration::from_millis(750),
+                sink_empty: false,
+                available_devices: Some(vec![]),
+                stream_alive: false,
+            },
+            &core,
+        );
+        assert!(grace_tick.is_empty());
+        assert!(state.waiting_for_output_recovery);
+        assert_eq!(state.missing_device_since, Some(t_unplug));
+
+        // Once grace expires, recovery runs with saved_pos instead of seeking the dead sink.
+        let expired_tick = state.apply(
+            Event::Tick {
+                now: t_unplug + OUTPUT_DEVICE_MISSING_GRACE,
+                sink_empty: false,
+                available_devices: Some(vec![]),
+                stream_alive: false,
+            },
+            &core,
+        );
+        assert_eq!(
+            expired_tick,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 45,
+                was_playing: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn pause_unplug_replug_same_device_name_recovers_dead_stream() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+        state.apply(Event::Pause(now + Duration::from_secs(20)), &core);
+
+        // Normal wake when the stream is still alive must not trigger a stream rebuild.
+        let healthy_wake = state.sync_output_on_wake(
+            &["Headphones".to_string()],
+            true,
+            now + Duration::from_secs(25),
+            &core,
+        );
+        assert!(healthy_wake.is_empty());
+
+        // Same device name after pause -> unplug -> replug must still recover because stream died.
+        let t_replugged = now + Duration::from_secs(30);
+        let dead_wake = state.sync_output_on_wake(
+            &["Headphones".to_string()],
+            false,
+            t_replugged,
+            &core,
+        );
+        assert_eq!(
+            dead_wake,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 20,
+                was_playing: false,
+            }]
+        );
+        state.finish_output_rebuild("Headphones".to_string(), Some(120), false, false, t_replugged);
+        assert_eq!(
+            state.apply(Event::Resume(t_replugged), &core),
+            vec![Effect::PlaySink]
+        );
+        assert!(!state.is_paused);
+        assert_eq!(state.position_at(t_replugged), 20);
+
+        // Replugging the same device name between active ticks must also trigger recovery.
+        let t_tick_replug = t_replugged + Duration::from_secs(5);
+        let tick_recover = state.apply(
+            Event::Tick {
+                now: t_tick_replug,
+                sink_empty: false,
+                available_devices: Some(vec!["Headphones".to_string()]),
+                stream_alive: false,
+            },
+            &core,
+        );
+        assert_eq!(
+            tick_recover,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 25,
+                was_playing: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn offline_youtube_resume_failure_restores_paused_state_for_r_retry() {
+        let core = Core::new();
+        core.put_tracks(vec![remote_track("yt1", 180)]);
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "yt1", 180, now);
+        state.apply(Event::Pause(now + Duration::from_secs(30)), &core);
+
+        // Resume while offline fails stream preparation while keeping the old paused sink.
+        let resume_1 = state.apply(Event::Resume(now + Duration::from_secs(35)), &core);
+        assert!(resume_1.contains(&Effect::Prepare {
+            id: "yt1".to_string(),
+            offset: 30,
+            paused: false,
+            preserve_on_error: true,
+        }));
+        let failed = state.apply(
+            Event::Prepared {
+                id: "yt1".to_string(),
+                offset: 30,
+                paused: false,
+                preserve_on_error: true,
+                result: Err("network unreachable".to_string()),
+                now: now + Duration::from_secs(36),
+            },
+            &core,
+        );
+        assert_eq!(
+            failed,
+            vec![Effect::Message("network unreachable".to_string())]
+        );
+        assert!(state.is_paused);
+        assert!(state.has_sink);
+        assert!(state.playback_start.is_none());
+        assert!(!state.needs_polling());
+
+        // Pressing `r` (Event::Resume) must retry refreshing from 30s instead of no-oping.
+        let resume_2 = state.apply(Event::Resume(now + Duration::from_secs(40)), &core);
+        assert_eq!(
+            resume_2,
+            vec![
+                Effect::Message("Refreshing YouTube audio stream...".to_string()),
+                Effect::Prepare {
+                    id: "yt1".to_string(),
+                    offset: 30,
+                    paused: false,
+                    preserve_on_error: true,
+                },
+            ]
+        );
+        let t_ok = now + Duration::from_secs(41);
+        let ok = state.apply(
+            Event::Prepared {
+                id: "yt1".to_string(),
+                offset: 30,
+                paused: false,
+                preserve_on_error: true,
+                result: Ok(180),
+                now: t_ok,
+            },
+            &core,
+        );
+        assert!(ok.contains(&Effect::PlaySink));
+        assert!(!state.is_paused);
+        assert_eq!(state.position_at(t_ok), 30);
+
+        // Initial PlayTrack failure offline must also leave is_paused = true so `r` can retry.
+        let core2 = Core::new();
+        core2.put_tracks(vec![remote_track("yt2", 180)]);
+        let mut state2 = PlayerState::new(false, true, Some("Speakers".to_string()));
+        state2.apply(Event::PlayTrack("yt2".to_string(), TrackStartMode::InQueue), &core2);
+        state2.apply(
+            Event::Prepared {
+                id: "yt2".to_string(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Err("offline".to_string()),
+                now,
+            },
+            &core2,
+        );
+        assert!(state2.is_paused);
+        assert!(!state2.has_sink);
+        assert!(state2
+            .apply(Event::Resume(now + Duration::from_secs(5)), &core2)
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id, offset: 0, .. } if id == "yt2")));
     }
 }
