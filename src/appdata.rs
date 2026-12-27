@@ -17,8 +17,6 @@ use aes_gcm::{Aes256Gcm, Nonce};
 #[cfg(target_os = "windows")]
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 #[cfg(target_os = "windows")]
-use std::collections::BTreeMap;
-#[cfg(target_os = "windows")]
 use std::ffi::OsString;
 #[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStringExt;
@@ -420,6 +418,11 @@ impl KeyBind {
             } else if (ctrl || alt) && ch.is_ascii_alphabetic() {
                 ch = ch.to_ascii_lowercase();
             }
+            if ctrl && !ch.is_ascii_alphabetic() {
+                return Err(format!(
+                    "'{raw}' does not work reliably in most terminals; use 'Ctrl+<letter>' or omit Ctrl+"
+                ));
+            }
             if ctrl && !alt && matches!(ch, 'm' | 'i') {
                 let equivalent = if ch == 'm' { "Enter" } else { "Tab" };
                 return Err(format!(
@@ -433,7 +436,7 @@ impl KeyBind {
                     "Shift+ modifier is not supported for '{raw}'"
                 ));
             }
-            match rest.to_ascii_lowercase().as_str() {
+            let code = match rest.to_ascii_lowercase().as_str() {
                 "space" => KeyCode::Char(' '),
                 "enter" | "return" => KeyCode::Enter,
                 "esc" | "escape" => KeyCode::Esc,
@@ -467,7 +470,22 @@ impl KeyBind {
                         return Err(format!("unknown key binding '{raw}'"));
                     }
                 }
+            };
+            if ctrl
+                && matches!(
+                    code,
+                    KeyCode::Enter
+                        | KeyCode::Esc
+                        | KeyCode::Tab
+                        | KeyCode::BackTab
+                        | KeyCode::Backspace
+                )
+            {
+                return Err(format!(
+                    "'{raw}' does not work reliably in most terminals; omit Ctrl+ or use 'Ctrl+<letter>'"
+                ));
             }
+            code
         };
 
         Ok(Self { code, ctrl, alt })
@@ -818,9 +836,9 @@ impl<'de> Deserialize<'de> for Keybindings {
     where
         D: serde::Deserializer<'de>,
     {
-        match serde_json::Value::deserialize(deserializer) {
-            Ok(serde_json::Value::Null) => Ok(Keybindings::default()),
-            Ok(serde_json::Value::Object(map)) => {
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Null => Ok(Keybindings::default()),
+            serde_json::Value::Object(map) => {
                 let mut raw_overrides = Vec::new();
                 let mut warnings = Vec::new();
                 for (raw_action, raw_value) in map {
@@ -842,7 +860,7 @@ impl<'de> Deserialize<'de> for Keybindings {
                 }
                 Ok(Keybindings::from_overrides_lenient(raw_overrides, warnings))
             }
-            Ok(_) | Err(_) => {
+            _ => {
                 let mut kb = Keybindings::default();
                 kb.warnings
                     .push("invalid 'keybindings' section; using defaults".to_string());
@@ -1767,10 +1785,31 @@ mod tests {
             "Ctrl+M",
             "Ctrl+i",
             "Ctrl+I",
+            "Ctrl+/",
+            "Control+/",
+            "Ctrl+?",
+            "Ctrl+1",
+            "Ctrl+Alt+/",
+            "Ctrl+Enter",
+            "Ctrl+Return",
+            "Control+Enter",
+            "Ctrl+Tab",
+            "Ctrl+BackTab",
+            "Ctrl+Esc",
+            "Ctrl+Backspace",
+            "Ctrl+Alt+Enter",
         ] {
             assert!(
                 KeyBind::parse(invalid).is_err(),
                 "expected '{invalid}' to be rejected"
+            );
+        }
+
+        // Valid bindings remain accepted.
+        for valid in ["Ctrl+Space", "Ctrl+Left", "Ctrl+F1", "Alt+/", "Alt+Enter"] {
+            assert!(
+                KeyBind::parse(valid).is_ok(),
+                "expected '{valid}' to be accepted"
             );
         }
 
@@ -1785,10 +1824,12 @@ mod tests {
             "seek_backward_5": "Shift+Left",
             "next_track": "Ctrl+Shift+n",
             "play_or_open": "Ctrl+m",
-            "lyrics": "Ctrl+i"
+            "lyrics": "Ctrl+i",
+            "search": "Ctrl+/",
+            "add_to_queue": "Ctrl+Enter"
         });
         let cfg = serde_json::from_value::<AppConfig>(value).unwrap();
-        assert_eq!(cfg.keybindings.warnings().len(), 4);
+        assert_eq!(cfg.keybindings.warnings().len(), 6);
         assert_eq!(
             cfg.keybindings.keys(Action::SeekBackward5),
             &[KeyBind::parse("Left").unwrap()]
@@ -1805,5 +1846,85 @@ mod tests {
             cfg.keybindings.keys(Action::Lyrics),
             &[KeyBind::parse("y").unwrap()]
         );
+        assert_eq!(
+            cfg.keybindings.keys(Action::Search),
+            &[KeyBind::parse("/").unwrap()]
+        );
+        assert_eq!(
+            cfg.keybindings.keys(Action::AddToQueue),
+            &[KeyBind::parse("a").unwrap()]
+        );
+    }
+
+    #[test]
+    fn syntax_error_in_keybindings_fails_load_and_wrong_type_uses_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytuff_syntax_err_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            playlists_file: dir.join("playlists.json"),
+            lyrics_dir: dir.join("lyrics"),
+            downloads_dir: dir.join("downloads"),
+        };
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. JSON syntax typo inside keybindings (even as the last key) must error, not load defaults.
+        let base = serde_json::to_string_pretty(&AppConfig::default()).unwrap();
+        let insert_at = base.rfind('}').unwrap();
+        let bad_trailing_comma = format!(
+            "{},\n  \"keybindings\": {{\n    \"next_track\": \"x\",\n  }}\n}}",
+            &base[..insert_at].trim_end()
+        );
+        fs::write(&paths.config_file, &bad_trailing_comma).unwrap();
+        assert!(
+            AppConfig::load(&paths).is_err(),
+            "trailing comma inside keybindings must fail config load"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.config_file).unwrap(),
+            bad_trailing_comma
+        );
+
+        let bad_array_comma = format!(
+            "{},\n  \"keybindings\": {{\n    \"next_track\": [\"x\",]\n  }}\n}}",
+            &base[..insert_at].trim_end()
+        );
+        fs::write(&paths.config_file, &bad_array_comma).unwrap();
+        assert!(
+            AppConfig::load(&paths).is_err(),
+            "trailing comma inside keybindings array must fail config load"
+        );
+
+        // 2. Syntactically valid JSON with wrong type for `keybindings` warns and uses defaults,
+        //    and an unrelated save preserves the on-disk entry rather than wiping it.
+        let mut wrong_type = serde_json::to_value(AppConfig::default()).unwrap();
+        wrong_type["keybindings"] = serde_json::json!(["next_track"]);
+        fs::write(
+            &paths.config_file,
+            serde_json::to_vec_pretty(&wrong_type).unwrap(),
+        )
+        .unwrap();
+
+        let mut loaded = AppConfig::load(&paths).unwrap();
+        assert_eq!(loaded.keybindings.keys(Action::NextTrack), &[KeyBind::parse("n").unwrap()]);
+        assert_eq!(loaded.keybindings.warnings().len(), 1);
+
+        loaded.autoplay = true;
+        loaded.save(&paths).unwrap();
+        let after_save: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.config_file).unwrap()).unwrap();
+        assert_eq!(after_save["autoplay"], serde_json::json!(true));
+        assert_eq!(after_save["keybindings"], serde_json::json!(["next_track"]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
