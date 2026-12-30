@@ -1496,8 +1496,9 @@ impl AudioDriver {
                         | PlaybackCommand::Prepared(..)
                         | PlaybackCommand::SwitchDevice(_)
                 ) {
+                    let was_asleep = poll_timeout.is_none();
                     let stream_alive = self.stream_is_alive();
-                    let force_check = poll_timeout.is_none()
+                    let force_check = was_asleep
                         || !stream_alive
                         || cmd_now.saturating_duration_since(self.last_device_check)
                             >= Duration::from_millis(750)
@@ -1514,6 +1515,7 @@ impl AudioDriver {
                         let effects = self.state.sync_output_on_wake(
                             &devices,
                             stream_alive,
+                            was_asleep,
                             cmd_now,
                             &self.core,
                         );

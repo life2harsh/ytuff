@@ -327,6 +327,7 @@ impl PlayerState {
         &mut self,
         available_devices: &[String],
         stream_alive: bool,
+        was_asleep: bool,
         now: Instant,
         core: &Core,
     ) -> Vec<Effect> {
@@ -351,12 +352,12 @@ impl PlayerState {
             &mut self.missing_device_since,
             now,
         );
-        // Device name presence alone is insufficient after sleep/unplug-replug:
-        // if the old OutputStream died while unplugged, rebuild even for the same name.
-        if missing
-            || (!available_devices.is_empty()
-                && (self.missing_device_since.is_some() || !stream_alive))
-        {
+        // Only skip the 2-second grace period when the loop was asleep (paused/stopped) or the
+        // active stream is confirmed dead; a single transient listing failure while awake & alive
+        // must respect OUTPUT_DEVICE_MISSING_GRACE.
+        let skip_grace = !available_devices.is_empty()
+            && ((was_asleep && self.missing_device_since.is_some()) || !stream_alive);
+        if missing || skip_grace {
             self.missing_device_since = None;
             let previous_device = self.current_device_name.clone();
             let (saved_pos, was_playing) = self.begin_output_rebuild(now, core);
@@ -1384,6 +1385,7 @@ mod tests {
         let wake = state.sync_output_on_wake(
             &["Speakers".to_string()],
             false,
+            true,
             now + Duration::from_secs(30),
             &core,
         );
@@ -1401,7 +1403,8 @@ mod tests {
 
         // If only device disappeared (empty listing), wake does not switch immediately,
         // and defer_sink_seek keeps the target position without calling try_seek on a dead sink.
-        let empty_wake = state.sync_output_on_wake(&[], false, now + Duration::from_secs(35), &core);
+        let empty_wake =
+            state.sync_output_on_wake(&[], false, true, now + Duration::from_secs(35), &core);
         assert!(empty_wake.is_empty());
         assert!(state.missing_device_since.is_some());
         assert!(state.needs_polling());
@@ -1423,6 +1426,7 @@ mod tests {
         let wake = state.sync_output_on_wake(
             &["Speakers".to_string()],
             false,
+            true,
             now + Duration::from_secs(10),
             &core,
         );
@@ -1457,7 +1461,7 @@ mod tests {
         state.apply(Event::Pause(now + Duration::from_secs(15)), &core);
 
         let t_resume = now + Duration::from_secs(20);
-        assert!(state.sync_output_on_wake(&[], true, t_resume, &core).is_empty());
+        assert!(state.sync_output_on_wake(&[], true, true, t_resume, &core).is_empty());
         state.apply(Event::Resume(t_resume), &core);
         assert!(!state.is_paused);
 
@@ -1517,7 +1521,7 @@ mod tests {
         state.apply(Event::Pause(now + Duration::from_secs(10)), &core);
 
         let t_resume = now + Duration::from_secs(12);
-        let wake = state.sync_output_on_wake(&[], true, t_resume, &core);
+        let wake = state.sync_output_on_wake(&[], true, true, t_resume, &core);
         assert!(wake.is_empty());
         let resume_effects = state.apply(Event::Resume(t_resume), &core);
         assert_eq!(resume_effects, vec![Effect::PlaySink]);
@@ -1574,7 +1578,7 @@ mod tests {
         start_and_prepare(&mut state, &core, "a", 120, now);
         let t_unplug = now + Duration::from_secs(10);
         assert!(state
-            .sync_output_on_wake(&[], false, t_unplug, &core)
+            .sync_output_on_wake(&[], false, false, t_unplug, &core)
             .is_empty());
         assert_eq!(state.missing_device_since, Some(t_unplug));
 
@@ -1631,6 +1635,7 @@ mod tests {
         let healthy_wake = state.sync_output_on_wake(
             &["Headphones".to_string()],
             true,
+            true,
             now + Duration::from_secs(25),
             &core,
         );
@@ -1641,6 +1646,7 @@ mod tests {
         let dead_wake = state.sync_output_on_wake(
             &["Headphones".to_string()],
             false,
+            true,
             t_replugged,
             &core,
         );
@@ -1914,5 +1920,118 @@ mod tests {
         assert!(!state.is_paused);
         assert!(state.has_sink);
         assert!(!state.needs_polling());
+    }
+
+    #[test]
+    fn transient_device_listing_drop_while_awake_respects_grace_period() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+
+        // Single transient listing missing Headphones while another device is present and the
+        // stream is alive must NOT switch devices on an awake command (e.g., VolumeUp).
+        let t_glitch = now + Duration::from_secs(5);
+        let glitch = state.sync_output_on_wake(
+            &["Speakers".to_string()],
+            true,
+            false,
+            t_glitch,
+            &core,
+        );
+        assert!(glitch.is_empty());
+        assert_eq!(state.current_device_name.as_deref(), Some("Headphones"));
+        assert_eq!(state.missing_device_since, Some(t_glitch));
+
+        // Still inside the 2s grace period: must still wait without switching.
+        let t_before_grace = t_glitch + OUTPUT_DEVICE_MISSING_GRACE - Duration::from_millis(1);
+        assert!(state
+            .sync_output_on_wake(&["Speakers".to_string()], true, false, t_before_grace, &core)
+            .is_empty());
+
+        // When the next listing sees Headphones again, grace timer clears with zero switch.
+        let t_cleared = t_before_grace + Duration::from_millis(100);
+        assert!(state
+            .apply(
+                Event::Tick {
+                    now: t_cleared,
+                    sink_empty: false,
+                    available_devices: Some(vec!["Headphones".to_string(), "Speakers".to_string()]),
+                    stream_alive: true,
+                },
+                &core,
+            )
+            .is_empty());
+        assert_eq!(state.current_device_name.as_deref(), Some("Headphones"));
+        assert!(state.missing_device_since.is_none());
+
+        // Genuine device loss while awake still switches once the 2s grace period elapses.
+        let t_lost = t_cleared + Duration::from_secs(2);
+        assert!(state
+            .sync_output_on_wake(&["Speakers".to_string()], true, false, t_lost, &core)
+            .is_empty());
+        let recover = state.sync_output_on_wake(
+            &["Speakers".to_string()],
+            true,
+            false,
+            t_lost + OUTPUT_DEVICE_MISSING_GRACE,
+            &core,
+        );
+        assert_eq!(
+            recover,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 11,
+                was_playing: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn sync_output_on_wake_skips_grace_when_asleep_or_stream_dead() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let now = Instant::now();
+
+        // Loop was asleep (paused) and device disappeared while another device is available.
+        let mut asleep_state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        start_and_prepare(&mut asleep_state, &core, "a", 120, now);
+        asleep_state.apply(Event::Pause(now + Duration::from_secs(10)), &core);
+        let asleep_wake = asleep_state.sync_output_on_wake(
+            &["Speakers".to_string()],
+            true,
+            true,
+            now + Duration::from_secs(11),
+            &core,
+        );
+        assert_eq!(
+            asleep_wake,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 10,
+                was_playing: false,
+            }]
+        );
+
+        // Loop was awake, active stream is confirmed dead, and another device is available.
+        let mut dead_state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        start_and_prepare(&mut dead_state, &core, "a", 120, now);
+        let dead_wake = dead_state.sync_output_on_wake(
+            &["Speakers".to_string()],
+            false,
+            false,
+            now + Duration::from_secs(15),
+            &core,
+        );
+        assert_eq!(
+            dead_wake,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 15,
+                was_playing: true,
+            }]
+        );
     }
 }
