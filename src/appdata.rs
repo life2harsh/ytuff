@@ -936,12 +936,19 @@ impl AppConfig {
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
         paths.ensure()?;
         let mut out = serde_json::to_value(self)?;
-        if self.loaded_keybindings.as_ref() == Some(&self.keybindings) && paths.config_file.exists()
-        {
-            if let Ok(disk_txt) = fs::read_to_string(&paths.config_file) {
-                if let Ok(serde_json::Value::Object(disk_map)) =
-                    serde_json::from_str::<serde_json::Value>(&disk_txt)
-                {
+        match fs::read_to_string(&paths.config_file) {
+            Ok(disk_txt) => {
+                let serde_json::Value::Object(disk_map) =
+                    serde_json::from_str::<serde_json::Value>(&disk_txt).with_context(|| {
+                        format!("Could not parse {}", paths.config_file.display())
+                    })?
+                else {
+                    anyhow::bail!(
+                        "Could not parse {}: expected a JSON object",
+                        paths.config_file.display()
+                    );
+                };
+                if self.loaded_keybindings.as_ref() == Some(&self.keybindings) {
                     if let Some(out_map) = out.as_object_mut() {
                         if let Some(disk_kb) = disk_map.get("keybindings") {
                             out_map.insert("keybindings".to_string(), disk_kb.clone());
@@ -951,8 +958,14 @@ impl AppConfig {
                     }
                 }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Could not read {}", paths.config_file.display()));
+            }
         }
-        fs::write(&paths.config_file, serde_json::to_vec_pretty(&out)?)
+        let bytes = serde_json::to_vec_pretty(&out)?;
+        fs::write(&paths.config_file, bytes)
             .with_context(|| format!("Could not write {}", paths.config_file.display()))
     }
 
@@ -1924,6 +1937,92 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&paths.config_file).unwrap()).unwrap();
         assert_eq!(after_save["autoplay"], serde_json::json!(true));
         assert_eq!(after_save["keybindings"], serde_json::json!(["next_track"]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_errors_without_overwriting_malformed_disk_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytuff_malformed_save_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            playlists_file: dir.join("playlists.json"),
+            lyrics_dir: dir.join("lyrics"),
+            downloads_dir: dir.join("downloads"),
+        };
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut initial = serde_json::to_value(AppConfig::default()).unwrap();
+        initial["keybindings"] = serde_json::json!({
+            "next_track": "x",
+            "volume_down": "_"
+        });
+        fs::write(
+            &paths.config_file,
+            serde_json::to_vec_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::load(&paths).unwrap();
+        assert!(cfg.keybindings.warnings().is_empty());
+        assert_eq!(
+            cfg.keybindings.keys(Action::NextTrack),
+            &[KeyBind::parse("x").unwrap()]
+        );
+
+        // Simulate a live user edit leaving malformed JSON on disk (e.g. `"next_track": "x",}`).
+        let base = serde_json::to_string_pretty(&AppConfig::default()).unwrap();
+        let insert_at = base.rfind('}').unwrap();
+        let malformed = format!(
+            "{},\n  \"keybindings\": {{\n    \"next_track\": \"x\",}}\n}}",
+            &base[..insert_at].trim_end()
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&malformed).is_err());
+        fs::write(&paths.config_file, &malformed).unwrap();
+        let malformed_bytes = fs::read(&paths.config_file).unwrap();
+
+        // Triggering a save (such as pressing B for buffering status) must fail and leave disk untouched.
+        cfg.show_buffering_status = false;
+        assert!(
+            cfg.save(&paths).is_err(),
+            "save must return an error when on-disk config.json is malformed"
+        );
+        assert_eq!(
+            fs::read(&paths.config_file).unwrap(),
+            malformed_bytes,
+            "malformed config.json must remain byte-for-byte unchanged"
+        );
+
+        // Non-object JSON on disk must also error without overwriting.
+        let non_object = "[]";
+        fs::write(&paths.config_file, non_object).unwrap();
+        assert!(cfg.save(&paths).is_err());
+        assert_eq!(fs::read(&paths.config_file).unwrap(), non_object.as_bytes());
+
+        // Once the user fixes the JSON syntax error, save succeeds and preserves the live edit.
+        let fixed = format!(
+            "{},\n  \"keybindings\": {{\n    \"next_track\": \"w\"\n  }}\n}}",
+            &base[..insert_at].trim_end()
+        );
+        fs::write(&paths.config_file, &fixed).unwrap();
+        cfg.save(&paths).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.config_file).unwrap()).unwrap();
+        assert_eq!(saved["show_buffering_status"], serde_json::json!(false));
+        assert_eq!(
+            saved["keybindings"],
+            serde_json::json!({ "next_track": "w" })
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
