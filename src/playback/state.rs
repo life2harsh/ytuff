@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 pub(crate) const AUTOPLAY_REFILL_THRESHOLD: usize = 4;
 pub(crate) const PLAYBACK_FINISH_DEBOUNCE: Duration = Duration::from_millis(500);
 pub(crate) const OUTPUT_DEVICE_MISSING_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const NO_OUTPUT_MSG: &str = "No audio output available; waiting for another device";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectionKind {
@@ -195,7 +196,14 @@ pub(crate) enum TrackStartMode {
 pub(crate) enum Event {
     PlayTrack(String, TrackStartMode),
     PlayCollection(Vec<String>, usize, CollectionKind),
-    Prepared { id: String, offset: u64, paused: bool, preserve_on_error: bool, result: Result<u64, String>, now: Instant },
+    Prepared {
+        id: String,
+        offset: u64,
+        paused: bool,
+        preserve_on_error: bool,
+        result: Result<u64, String>,
+        now: Instant,
+    },
     Pause(Instant),
     Resume(Instant),
     TogglePause(Instant),
@@ -217,15 +225,27 @@ pub(crate) enum Event {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Effect {
-    Prepare { id: String, offset: u64, paused: bool, preserve_on_error: bool },
+    Prepare {
+        id: String,
+        offset: u64,
+        paused: bool,
+        preserve_on_error: bool,
+    },
     PlaySink,
     PauseSink,
     DropSink,
     RestoreSink(u64),
     RestartInPlace(String),
-    SeedAutoplay { seed_id: String, sync: bool },
+    SeedAutoplay {
+        seed_id: String,
+        sync: bool,
+    },
     PrefetchNext,
-    RecoverOutput { previous_device: Option<String>, saved_pos: u64, was_playing: bool },
+    RecoverOutput {
+        previous_device: Option<String>,
+        saved_pos: u64,
+        was_playing: bool,
+    },
     RetryOutputRestore,
     UpdateDiscord(String),
     ClearDiscord,
@@ -323,6 +343,22 @@ impl PlayerState {
         }
     }
 
+    fn push_recover_output(
+        &mut self,
+        previous_device: Option<String>,
+        now: Instant,
+        core: &Core,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.missing_device_since = None;
+        let (saved_pos, was_playing) = self.begin_output_rebuild(now, core);
+        effects.push(Effect::RecoverOutput {
+            previous_device,
+            saved_pos,
+            was_playing,
+        });
+    }
+
     pub(crate) fn sync_output_on_wake(
         &mut self,
         available_devices: &[String],
@@ -333,16 +369,9 @@ impl PlayerState {
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
         if !self.has_stream_handle || self.current_device_name.is_none() {
-            if available_devices.is_empty() {
-                return effects;
+            if !available_devices.is_empty() {
+                self.push_recover_output(None, now, core, &mut effects);
             }
-            self.missing_device_since = None;
-            let (saved_pos, was_playing) = self.begin_output_rebuild(now, core);
-            effects.push(Effect::RecoverOutput {
-                previous_device: None,
-                saved_pos,
-                was_playing,
-            });
             return effects;
         }
         let missing = output_recovery_needed(
@@ -358,14 +387,8 @@ impl PlayerState {
         let skip_grace = !available_devices.is_empty()
             && ((was_asleep && self.missing_device_since.is_some()) || !stream_alive);
         if missing || skip_grace {
-            self.missing_device_since = None;
             let previous_device = self.current_device_name.clone();
-            let (saved_pos, was_playing) = self.begin_output_rebuild(now, core);
-            effects.push(Effect::RecoverOutput {
-                previous_device,
-                saved_pos,
-                was_playing,
-            });
+            self.push_recover_output(previous_device, now, core, &mut effects);
         }
         effects
     }
@@ -389,17 +412,21 @@ impl PlayerState {
                 result,
                 now,
             } => self.handle_prepared(
-                id, offset, paused, preserve_on_error, result, now, core, &mut effects,
+                id,
+                offset,
+                paused,
+                preserve_on_error,
+                result,
+                now,
+                core,
+                &mut effects,
             ),
             Event::Pause(now) => self.handle_pause(now, core, &mut effects),
             Event::Resume(now) => self.handle_resume(now, core, &mut effects),
-            Event::TogglePause(now) => {
-                if self.is_paused {
-                    self.handle_resume(now, core, &mut effects);
-                } else {
-                    self.handle_pause(now, core, &mut effects);
-                }
+            Event::TogglePause(now) if self.is_paused => {
+                self.handle_resume(now, core, &mut effects)
             }
+            Event::TogglePause(now) => self.handle_pause(now, core, &mut effects),
             Event::Stop => self.handle_stop(core, &mut effects),
             Event::ClearQueue => {
                 core.clear_queue();
@@ -522,16 +549,9 @@ impl PlayerState {
 
     pub(crate) fn reset_for_file(&mut self, path: String, core: &Core) -> Vec<Effect> {
         let mut effects = Vec::new();
-        self.preparing_track_id = None;
-        self.has_sink = false;
+        self.reset_playback(core, &mut effects);
         self.current_file_path = Some(path);
-        self.current_duration = 0;
-        core.set_cur(None);
-        self.last_finished_track_id = None;
         self.active_collection = None;
-        self.is_paused = false;
-        self.elapsed_before_pause = 0;
-        self.playback_start = None;
         self.disable_shuffle(&mut effects);
         effects
     }
@@ -545,9 +565,7 @@ impl PlayerState {
     ) {
         if mode == TrackStartMode::ClearQueue {
             core.clear_queue();
-            self.active_collection = None;
             self.queue_before_shuffle = None;
-            self.disable_shuffle(effects);
         }
         let Some(track) = core.track(&id) else {
             effects.push(Effect::Message(
@@ -555,16 +573,12 @@ impl PlayerState {
             ));
             return;
         };
-        if mode == TrackStartMode::InQueue {
-            if let Some(collection) = self.active_collection.as_mut() {
-                if !collection.set_current(&id) {
-                    self.active_collection = None;
-                }
-            }
-            if self.active_collection.is_none() {
-                self.disable_shuffle(effects);
-            }
-        } else {
+        if mode != TrackStartMode::InQueue
+            || !self
+                .active_collection
+                .as_mut()
+                .is_some_and(|c| c.set_current(&id))
+        {
             self.active_collection = None;
             self.disable_shuffle(effects);
         }
@@ -584,16 +598,19 @@ impl PlayerState {
 
         if !self.has_stream_handle || self.missing_device_since.is_some() {
             self.waiting_for_output_recovery = true;
-            effects.push(Effect::Message(
-                "No audio output available; waiting for another device".to_string(),
-            ));
+            effects.push(Effect::Message(NO_OUTPUT_MSG.to_string()));
             return;
         }
         if track.is_sc() {
             effects.push(Effect::Message("Buffering YouTube audio...".to_string()));
         }
         self.preparing_track_id = Some(id.clone());
-        effects.push(Effect::Prepare { id: id.clone(), offset: 0, paused: false, preserve_on_error: false });
+        effects.push(Effect::Prepare {
+            id: id.clone(),
+            offset: 0,
+            paused: false,
+            preserve_on_error: false,
+        });
         effects.push(Effect::UpdateDiscord(id));
     }
 
@@ -605,7 +622,9 @@ impl PlayerState {
         core: &Core,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(active) = ActiveCollection::new(ids, start_index, kind, self.shuffle_enabled)
+        let Some((active, track_id)) =
+            ActiveCollection::new(ids, start_index, kind, self.shuffle_enabled)
+                .and_then(|a| a.current_id().map(ToOwned::to_owned).map(|id| (a, id)))
         else {
             effects.push(Effect::Message(
                 "That collection does not contain any playable tracks".to_string(),
@@ -615,12 +634,6 @@ impl PlayerState {
         if !active.is_playlist() {
             self.disable_shuffle(effects);
         }
-        let Some(track_id) = active.current_id().map(ToOwned::to_owned) else {
-            effects.push(Effect::Message(
-                "That collection does not contain any playable tracks".to_string(),
-            ));
-            return;
-        };
         sync_collection_queue(core, &active, &[]);
         self.active_collection = Some(active);
         self.last_finished_track_id = None;
@@ -715,54 +728,40 @@ impl PlayerState {
             return;
         }
         let resume_pos = self.elapsed_before_pause;
-        if !self.has_stream_handle {
+        let remote_id = core
+            .cur_id()
+            .filter(|id| core.track(id).is_some_and(|t| t.is_sc()));
+        let missing = self.missing_device_since.is_some();
+        if !self.has_stream_handle || (missing && (!self.has_sink || remote_id.is_some())) {
             if self.has_restore_target(core) {
                 self.is_paused = false;
                 self.playback_start = None;
-                effects.push(Effect::Message(
-                    "No audio output available; waiting for another device".to_string(),
-                ));
+                self.waiting_for_output_recovery = true;
+                if remote_id.is_some() && self.has_sink {
+                    self.has_sink = false;
+                    effects.push(Effect::DropSink);
+                }
+                effects.push(Effect::Message(NO_OUTPUT_MSG.to_string()));
             }
             return;
         }
-        if let Some(track) = core
-            .cur_id()
-            .and_then(|id| core.track(&id))
-            .filter(|t| t.is_sc())
-        {
+        if let Some(id) = remote_id {
             self.is_paused = false;
             self.playback_start = None;
-            if self.missing_device_since.is_some() {
-                self.has_sink = false;
-                self.waiting_for_output_recovery = true;
-                effects.push(Effect::DropSink);
-                effects.push(Effect::Message(
-                    "No audio output available; waiting for another device".to_string(),
-                ));
-                return;
-            }
             effects.push(Effect::Message(
                 "Refreshing YouTube audio stream...".to_string(),
             ));
-            self.preparing_track_id = Some(track.id.clone());
-            effects.push(Effect::Prepare { id: track.id, offset: resume_pos, paused: false, preserve_on_error: true });
+            self.preparing_track_id = Some(id.clone());
+            effects.push(Effect::Prepare {
+                id,
+                offset: resume_pos,
+                paused: false,
+                preserve_on_error: true,
+            });
             return;
         }
-        if !self.has_sink || self.missing_device_since.is_some() {
-            if self.missing_device_since.is_some() && !self.has_sink {
-                self.is_paused = false;
-                self.playback_start = None;
-                self.waiting_for_output_recovery = true;
-                effects.push(Effect::Message(
-                    "No audio output available; waiting for another device".to_string(),
-                ));
-            } else if !self.has_sink {
-                effects.push(Effect::RestoreSink(resume_pos));
-            } else {
-                self.is_paused = false;
-                self.playback_start = Some(now);
-                effects.push(Effect::PlaySink);
-            }
+        if !self.has_sink {
+            effects.push(Effect::RestoreSink(resume_pos));
             return;
         }
         self.is_paused = false;
@@ -895,14 +894,8 @@ impl PlayerState {
             if (device_lost && (self.has_stream_handle || !devices.is_empty()))
                 || (dead_stream && !devices.is_empty())
             {
-                self.missing_device_since = None;
                 let previous_device_name = self.current_device_name.clone();
-                let (saved_position, was_playing) = self.begin_output_rebuild(now, core);
-                effects.push(Effect::RecoverOutput {
-                    previous_device: previous_device_name,
-                    saved_pos: saved_position,
-                    was_playing,
-                });
+                self.push_recover_output(previous_device_name, now, core, effects);
                 playback_finished = false;
             } else if self.missing_device_since.is_none() && stream_alive {
                 // Only retry restoring onto the existing stream when its device is actually
@@ -922,12 +915,12 @@ impl PlayerState {
         }
 
         if playback_finished {
-            let Some(current_id) = core.cur_id() else {
+            let Some(current_id) = core
+                .cur_id()
+                .filter(|id| self.last_finished_track_id.as_deref() != Some(id.as_str()))
+            else {
                 return;
             };
-            if self.last_finished_track_id.as_deref() == Some(current_id.as_str()) {
-                return;
-            }
             if self.repeat_mode == RepeatMode::One {
                 self.last_finished_track_id = Some(current_id.clone());
                 self.handle_play_track(current_id, TrackStartMode::InQueue, core, effects);
@@ -999,7 +992,10 @@ mod tests {
     }
 
     fn start_and_prepare(state: &mut PlayerState, core: &Core, id: &str, dur: u64, now: Instant) {
-        let effects = state.apply(Event::PlayTrack(id.to_string(), TrackStartMode::InQueue), core);
+        let effects = state.apply(
+            Event::PlayTrack(id.to_string(), TrackStartMode::InQueue),
+            core,
+        );
         assert!(effects
             .iter()
             .any(|e| matches!(e, Effect::Prepare { id: pid, .. } if pid == id)));
@@ -1397,7 +1393,13 @@ mod tests {
                 was_playing: false,
             }]
         );
-        state.finish_output_rebuild("Speakers".to_string(), Some(120), false, false, now + Duration::from_secs(30));
+        state.finish_output_rebuild(
+            "Speakers".to_string(),
+            Some(120),
+            false,
+            false,
+            now + Duration::from_secs(30),
+        );
         assert!(state.is_paused);
         assert_eq!(state.current_device_name.as_deref(), Some("Speakers"));
 
@@ -1438,7 +1440,13 @@ mod tests {
                 was_playing: false,
             }]
         );
-        state.finish_output_rebuild("Speakers".to_string(), None, false, false, now + Duration::from_secs(10));
+        state.finish_output_rebuild(
+            "Speakers".to_string(),
+            None,
+            false,
+            false,
+            now + Duration::from_secs(10),
+        );
         assert_eq!(state.current_device_name.as_deref(), Some("Speakers"));
 
         let play = state.apply(
@@ -1461,7 +1469,9 @@ mod tests {
         state.apply(Event::Pause(now + Duration::from_secs(15)), &core);
 
         let t_resume = now + Duration::from_secs(20);
-        assert!(state.sync_output_on_wake(&[], true, true, t_resume, &core).is_empty());
+        assert!(state
+            .sync_output_on_wake(&[], true, true, t_resume, &core)
+            .is_empty());
         state.apply(Event::Resume(t_resume), &core);
         assert!(!state.is_paused);
 
@@ -1643,13 +1653,8 @@ mod tests {
 
         // Same device name after pause -> unplug -> replug must still recover because stream died.
         let t_replugged = now + Duration::from_secs(30);
-        let dead_wake = state.sync_output_on_wake(
-            &["Headphones".to_string()],
-            false,
-            true,
-            t_replugged,
-            &core,
-        );
+        let dead_wake =
+            state.sync_output_on_wake(&["Headphones".to_string()], false, true, t_replugged, &core);
         assert_eq!(
             dead_wake,
             vec![Effect::RecoverOutput {
@@ -1658,7 +1663,13 @@ mod tests {
                 was_playing: false,
             }]
         );
-        state.finish_output_rebuild("Headphones".to_string(), Some(120), false, false, t_replugged);
+        state.finish_output_rebuild(
+            "Headphones".to_string(),
+            Some(120),
+            false,
+            false,
+            t_replugged,
+        );
         assert_eq!(
             state.apply(Event::Resume(t_replugged), &core),
             vec![Effect::PlaySink]
@@ -1759,7 +1770,10 @@ mod tests {
         let core2 = Core::new();
         core2.put_tracks(vec![remote_track("yt2", 180)]);
         let mut state2 = PlayerState::new(false, true, Some("Speakers".to_string()));
-        state2.apply(Event::PlayTrack("yt2".to_string(), TrackStartMode::InQueue), &core2);
+        state2.apply(
+            Event::PlayTrack("yt2".to_string(), TrackStartMode::InQueue),
+            &core2,
+        );
         state2.apply(
             Event::Prepared {
                 id: "yt2".to_string(),
@@ -1934,13 +1948,8 @@ mod tests {
         // Single transient listing missing Headphones while another device is present and the
         // stream is alive must NOT switch devices on an awake command (e.g., VolumeUp).
         let t_glitch = now + Duration::from_secs(5);
-        let glitch = state.sync_output_on_wake(
-            &["Speakers".to_string()],
-            true,
-            false,
-            t_glitch,
-            &core,
-        );
+        let glitch =
+            state.sync_output_on_wake(&["Speakers".to_string()], true, false, t_glitch, &core);
         assert!(glitch.is_empty());
         assert_eq!(state.current_device_name.as_deref(), Some("Headphones"));
         assert_eq!(state.missing_device_since, Some(t_glitch));
@@ -1948,7 +1957,13 @@ mod tests {
         // Still inside the 2s grace period: must still wait without switching.
         let t_before_grace = t_glitch + OUTPUT_DEVICE_MISSING_GRACE - Duration::from_millis(1);
         assert!(state
-            .sync_output_on_wake(&["Speakers".to_string()], true, false, t_before_grace, &core)
+            .sync_output_on_wake(
+                &["Speakers".to_string()],
+                true,
+                false,
+                t_before_grace,
+                &core
+            )
             .is_empty());
 
         // When the next listing sees Headphones again, grace timer clears with zero switch.
