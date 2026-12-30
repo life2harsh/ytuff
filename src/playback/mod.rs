@@ -17,7 +17,7 @@ use std::io::{BufReader, Cursor, ErrorKind, Read, Seek};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
@@ -40,7 +40,6 @@ const FFMPEG_SAMPLE_RATE: u32 = 48_000;
 
 const FFMPEG_START_TIMEOUT: Duration = Duration::from_secs(10);
 const FFMPEG_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
-const FFMPEG_RECV_TIMEOUT: Duration = Duration::from_millis(100);
 const FFMPEG_BUFFER_CHUNKS: usize = 32;
 const STREAM_HEARTBEAT_STALE_MS: u64 = 120;
 const STREAM_HEARTBEAT_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -98,11 +97,20 @@ pub struct PlaybackHandle {
     pub msg_rx: Receiver<String>,
 }
 
+struct PullGuard<'a>(&'a AtomicUsize);
+
+impl Drop for PullGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 struct VisualizerSource<S> {
     inner: S,
     fft_processor: Arc<Mutex<FftProcessor>>,
     visualizer_tx: Sender<Vec<f32>>,
     visualizer_enabled: Arc<Mutex<bool>>,
+    source_pulls: Option<Arc<AtomicUsize>>,
 }
 
 impl<S> VisualizerSource<S> {
@@ -111,12 +119,14 @@ impl<S> VisualizerSource<S> {
         fft_processor: Arc<Mutex<FftProcessor>>,
         visualizer_tx: Sender<Vec<f32>>,
         visualizer_enabled: Arc<Mutex<bool>>,
+        source_pulls: Option<Arc<AtomicUsize>>,
     ) -> Self {
         Self {
             inner,
             fft_processor,
             visualizer_tx,
             visualizer_enabled,
+            source_pulls,
         }
     }
 }
@@ -128,7 +138,13 @@ where
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let sample = self.inner.next()?;
+        let sample = {
+            let _pull = self.source_pulls.as_deref().map(|pulls| {
+                pulls.fetch_add(1, Ordering::Acquire);
+                PullGuard(pulls)
+            });
+            self.inner.next()?
+        };
 
         if *self.visualizer_enabled.lock().unwrap() {
             if let Ok(mut processor) = self.fft_processor.lock() {
@@ -305,6 +321,7 @@ struct SinkEnv {
     visualizer_tx: Sender<Vec<f32>>,
     visualizer_enabled: Arc<Mutex<bool>>,
     volume: f32,
+    source_pulls: Option<Arc<AtomicUsize>>,
 }
 
 fn sink_from_reader<R>(
@@ -344,6 +361,7 @@ where
         env.fft_processor.clone(),
         env.visualizer_tx.clone(),
         env.visualizer_enabled.clone(),
+        env.source_pulls.clone(),
     );
 
     let sink = Sink::try_new(handle)?;
@@ -644,6 +662,7 @@ struct FfmpegPcmSource {
     prebuffer: VecDeque<f32>,
     reader_done: Arc<AtomicBool>,
     idle_since: Option<Instant>,
+    empty_polls: u16,
     duration: Option<Duration>,
 }
 
@@ -767,6 +786,7 @@ impl FfmpegPcmSource {
             prebuffer: first_chunk.into(),
             reader_done,
             idle_since: None,
+            empty_polls: 0,
             duration: (duration_secs > 0).then(|| Duration::from_secs(duration_secs)),
         };
 
@@ -797,25 +817,31 @@ impl Iterator for FfmpegPcmSource {
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(sample) = self.pop_buffered_sample() {
             self.idle_since = None;
+            self.empty_polls = 0;
             return Some(sample);
         }
 
-        match self.sample_rx.recv_timeout(FFMPEG_RECV_TIMEOUT) {
+        // Never block the real-time cpal audio callback waiting on network data; yield silence
+        // immediately so device heartbeats keep running while idle_since bounds true stalls.
+        match self.sample_rx.try_recv() {
             Ok(chunk) => {
                 self.current_chunk = chunk.into();
                 self.idle_since = None;
+                self.empty_polls = 0;
                 self.current_chunk.pop_front()
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => None,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(mpsc::TryRecvError::Disconnected) => None,
+            Err(mpsc::TryRecvError::Empty) => {
                 if self.reader_done.load(Ordering::Relaxed) {
                     return None;
                 }
-
-                match self.child.try_wait() {
-                    Ok(Some(_)) => return None,
-                    Err(_) => return None,
-                    Ok(None) => {}
+                if self.empty_polls == 0 {
+                    if !matches!(self.child.try_wait(), Ok(None)) {
+                        return None;
+                    }
+                    self.empty_polls = 4095;
+                } else {
+                    self.empty_polls -= 1;
                 }
 
                 let idle_since = self.idle_since.get_or_insert_with(Instant::now);
@@ -950,7 +976,7 @@ impl Iterator for StreamHeartbeat {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.sample_countdown == 0 {
-            self.sample_countdown = 255;
+            self.sample_countdown = 63;
             self.last_beat_ms
                 .store(self.opened_at.elapsed().as_millis() as u64, Ordering::Relaxed);
             self.beats.fetch_add(1, Ordering::Relaxed);
@@ -990,11 +1016,16 @@ struct StreamMonitor {
     last_beat_ms: Arc<AtomicU64>,
     beats: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
+    source_pulls: Arc<AtomicUsize>,
     stalled_at_beats: Option<u64>,
 }
 
 impl StreamMonitor {
     fn attach(handle: &OutputStreamHandle) -> Self {
+        Self::attach_with(|heartbeat| handle.play_raw(heartbeat).is_ok())
+    }
+
+    fn attach_with(add: impl FnOnce(StreamHeartbeat) -> bool) -> Self {
         let opened_at = Instant::now();
         let last_beat_ms = Arc::new(AtomicU64::new(0));
         let beats = Arc::new(AtomicU64::new(0));
@@ -1006,7 +1037,7 @@ impl StreamMonitor {
             alive: Arc::clone(&alive),
             sample_countdown: 0,
         };
-        if handle.play_raw(heartbeat).is_err() {
+        if !add(heartbeat) {
             alive.store(false, Ordering::Release);
         }
         Self {
@@ -1014,13 +1045,24 @@ impl StreamMonitor {
             last_beat_ms,
             beats,
             alive,
+            source_pulls: Arc::new(AtomicUsize::new(0)),
             stalled_at_beats: None,
         }
+    }
+
+    fn source_pulls(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.source_pulls)
     }
 
     fn is_alive(&mut self) -> bool {
         if !self.alive.load(Ordering::Acquire) {
             return false;
+        }
+        // A source stalled inside inner.next() prevents DynamicMixer from advancing the sibling
+        // heartbeat even on a healthy device; do not classify source starvation as device loss.
+        if self.source_pulls.load(Ordering::Acquire) > 0 {
+            self.stalled_at_beats = None;
+            return true;
         }
         let beats = self.beats.load(Ordering::Acquire);
         if self.stalled_at_beats == Some(beats) {
@@ -1037,6 +1079,10 @@ impl StreamMonitor {
             if !self.alive.load(Ordering::Acquire) {
                 return false;
             }
+            if self.source_pulls.load(Ordering::Acquire) > 0 {
+                self.stalled_at_beats = None;
+                return true;
+            }
             if self.beats.load(Ordering::Acquire) != beats {
                 return true;
             }
@@ -1044,6 +1090,113 @@ impl StreamMonitor {
         }
         self.stalled_at_beats = Some(beats);
         false
+    }
+}
+
+struct OwnedOutputStream {
+    close_tx: Option<Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl OwnedOutputStream {
+    fn open(
+        preferred_device_name: Option<String>,
+        allow_fallback_to_default: bool,
+    ) -> anyhow::Result<(Self, OutputStreamHandle, String, StreamMonitor)> {
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (close_tx, close_rx) = mpsc::channel();
+        // Open and drop OutputStream on a dedicated owner thread: OutputStream is !Send on some
+        // platforms and cpal::Stream::drop() joins the audio thread, so AudioDriver must neither
+        // move OutputStream across threads nor block waiting for slow teardown.
+        let join = thread::spawn(move || {
+            let host = rodio::cpal::default_host();
+            let opened = open_output_stream_on_host(
+                &host,
+                preferred_device_name.as_deref(),
+                allow_fallback_to_default,
+            );
+            match opened {
+                Ok((stream, handle, name, monitor)) => {
+                    if ready_tx.send(Ok((handle, name, monitor))).is_err() {
+                        let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(stream)));
+                        return;
+                    }
+                    let _ = close_rx.recv();
+                    let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(stream)));
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                }
+            }
+        });
+        match ready_rx.recv() {
+            Ok(Ok((handle, name, monitor))) => Ok((
+                Self {
+                    close_tx: Some(close_tx),
+                    handle: Some(join),
+                },
+                handle,
+                name,
+                monitor,
+            )),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(anyhow::anyhow!("Audio output thread exited unexpectedly"))
+            }
+        }
+    }
+
+    fn begin_close(&mut self) {
+        self.close_tx.take();
+    }
+}
+
+impl Drop for OwnedOutputStream {
+    fn drop(&mut self) {
+        self.close_tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct DropWorker<T: Send + 'static> {
+    tx: Option<Sender<T>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> DropWorker<T> {
+    fn new() -> Self {
+        Self {
+            tx: None,
+            handle: None,
+        }
+    }
+
+    fn enqueue(&mut self, item: T) {
+        let tx = self.tx.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<T>();
+            self.handle = Some(thread::spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(item)));
+                }
+            }));
+            tx
+        });
+        let _ = tx.send(item);
+    }
+}
+
+impl<T: Send + 'static> Drop for DropWorker<T> {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1156,77 +1309,22 @@ fn restore_playback_on_handle(
     Ok(None)
 }
 
-struct RebuiltOutput {
-    stream: OutputStream,
-    handle: OutputStreamHandle,
-    monitor: StreamMonitor,
-    device_name: String,
-    sink: Option<Sink>,
-    duration: u64,
-    restore_error: Option<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rebuild_output_stream(
+fn open_output_stream_on_host(
     host: &rodio::cpal::Host,
     preferred_device_name: Option<&str>,
     allow_fallback_to_default: bool,
-    core: &Core,
-    sc_client: &Arc<SoundCloudClient>,
-    current_track_id: &Option<String>,
-    current_file_path: &Option<String>,
-    saved_position: u64,
-    was_playing: bool,
-    env: &SinkEnv,
-) -> anyhow::Result<RebuiltOutput> {
-    let (stream, handle, device_name, monitor) = match preferred_device_name {
+) -> anyhow::Result<(OutputStream, OutputStreamHandle, String, StreamMonitor)> {
+    match preferred_device_name {
         Some(name) => match open_named_output_stream(host, name) {
-            Ok(stream) => stream,
+            Ok(stream) => Ok(stream),
             Err(err) if allow_fallback_to_default => {
                 let _ = err;
-                open_default_output_stream(host)?
+                open_default_output_stream(host)
             }
-            Err(err) => return Err(err),
+            Err(err) => Err(err),
         },
-        None => open_default_output_stream(host)?,
-    };
-
-    let mut restore_error = None;
-    let mut sink = None;
-    let mut duration = 0;
-
-    match restore_playback_on_handle(
-        &handle,
-        current_track_id,
-        current_file_path,
-        core,
-        sc_client,
-        env,
-        saved_position,
-    ) {
-        Ok(Some((new_sink, new_duration))) => {
-            if !was_playing {
-                new_sink.pause();
-            }
-
-            duration = new_duration;
-            sink = Some(new_sink);
-        }
-        Ok(None) => {}
-        Err(err) => {
-            restore_error = Some(err.to_string());
-        }
+        None => open_default_output_stream(host),
     }
-
-    Ok(RebuiltOutput {
-        stream,
-        handle,
-        monitor,
-        device_name,
-        sink,
-        duration,
-        restore_error,
-    })
 }
 
 fn fill_autoplay_queue(core: &Core, sc_client: &Arc<SoundCloudClient>, seed: &Track) -> bool {
@@ -1317,9 +1415,10 @@ struct AudioDriver {
     devices_tx: Sender<Vec<(String, bool)>>,
     msg_tx: Sender<String>,
     host: rodio::cpal::Host,
-    stream: Option<OutputStream>,
+    stream: Option<OwnedOutputStream>,
     stream_handle: Option<OutputStreamHandle>,
     stream_monitor: Option<StreamMonitor>,
+    teardown: DropWorker<OwnedOutputStream>,
     sink: Option<Arc<Sink>>,
     fft_processor: Arc<Mutex<FftProcessor>>,
     visualizer_tx: Sender<Vec<f32>>,
@@ -1344,10 +1443,9 @@ impl AudioDriver {
     fn drop_output_stream(&mut self) {
         self.stream_handle = None;
         self.stream_monitor = None;
-        if let Some(stream) = self.stream.take() {
-            // cpal's ALSA TriggerSender::wakeup asserts if the worker thread already died on
-            // disconnect; guard the drop so stream teardown cannot panic the audio driver.
-            let _ = catch_decoder_init(|| drop(stream));
+        if let Some(mut stream) = self.stream.take() {
+            stream.begin_close();
+            self.teardown.enqueue(stream);
         }
     }
 
@@ -1453,6 +1551,7 @@ impl AudioDriver {
             self.sync_status(Instant::now());
         }
         self.apply_effect(Effect::ClearDiscord);
+        self.drop_output_stream();
     }
 
     fn sync_status(&mut self, now: Instant) {
@@ -1575,6 +1674,7 @@ impl AudioDriver {
             visualizer_tx: self.visualizer_tx.clone(),
             visualizer_enabled: self.visualizer_enabled.clone(),
             volume: self.volume,
+            source_pulls: self.stream_monitor.as_ref().map(StreamMonitor::source_pulls),
         }
     }
 
@@ -1657,26 +1757,35 @@ impl AudioDriver {
         self.sink = None;
         self.drop_output_stream();
         let saved_track_id = self.core.cur_id();
-        let env = self.sink_env();
-        match rebuild_output_stream(
-            &self.host,
-            preferred_device,
-            allow_fallback,
-            &self.core,
-            &self.sc_client,
-            &saved_track_id,
-            &self.state.current_file_path,
-            saved_position,
-            was_playing,
-            &env,
-        ) {
-            Ok(recovered) => {
-                let device_name = recovered.device_name.clone();
-                let restored_duration = recovered.sink.as_ref().map(|_| recovered.duration);
-                self.stream = Some(recovered.stream);
-                self.stream_handle = Some(recovered.handle);
-                self.stream_monitor = Some(recovered.monitor);
-                self.sink = recovered.sink.map(Arc::new);
+        match OwnedOutputStream::open(preferred_device.map(str::to_owned), allow_fallback) {
+            Ok((stream, handle, device_name, monitor)) => {
+                self.stream = Some(stream);
+                self.stream_handle = Some(handle.clone());
+                self.stream_monitor = Some(monitor);
+                let env = self.sink_env();
+                let mut restore_error = None;
+                let restored_duration = match restore_playback_on_handle(
+                    &handle,
+                    &saved_track_id,
+                    &self.state.current_file_path,
+                    &self.core,
+                    &self.sc_client,
+                    &env,
+                    saved_position,
+                ) {
+                    Ok(Some((new_sink, new_duration))) => {
+                        if !was_playing {
+                            new_sink.pause();
+                        }
+                        self.sink = Some(Arc::new(new_sink));
+                        Some(new_duration)
+                    }
+                    Ok(None) => None,
+                    Err(err) => {
+                        restore_error = Some(err.to_string());
+                        None
+                    }
+                };
                 let still_remote = restore_target_is_remote(&self.core, &saved_track_id);
                 self.state.finish_output_rebuild(
                     device_name.clone(),
@@ -1697,7 +1806,7 @@ impl AudioDriver {
                     };
                     self.msg_tx.send(msg).ok();
                 }
-                if let Some(err) = recovered.restore_error {
+                if let Some(err) = restore_error {
                     self.msg_tx.send(err).ok();
                 }
             }
@@ -1982,7 +2091,7 @@ pub fn start_audio_thread(
     thread::spawn(move || {
         let host = rodio::cpal::default_host();
         let (stream, stream_handle, device_name, stream_monitor) =
-            match open_default_output_stream(&host) {
+            match OwnedOutputStream::open(None, true) {
                 Ok((stream, handle, name, monitor)) => {
                     (Some(stream), Some(handle), Some(name), Some(monitor))
                 }
@@ -2013,6 +2122,7 @@ pub fn start_audio_thread(
             stream,
             stream_handle,
             stream_monitor,
+            teardown: DropWorker::new(),
             sink: None,
             fft_processor: Arc::new(Mutex::new(FftProcessor::new(2048))),
             visualizer_tx,
@@ -2041,11 +2151,15 @@ pub fn start_audio_thread(
 }
 #[cfg(test)]
 mod tests {
-    use super::{try_seek_with_timeout, StreamHeartbeat, StreamMonitor};
+    use super::{
+        try_seek_with_timeout, DropWorker, FfmpegPcmSource, FftProcessor, StreamHeartbeat,
+        StreamMonitor, VisualizerSource, FFMPEG_SAMPLE_RATE, STREAM_HEARTBEAT_STALE_MS,
+    };
+    use rodio::dynamic_mixer;
     use rodio::source::SineWave;
     use rodio::{Sink, Source};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -2106,6 +2220,7 @@ mod tests {
             last_beat_ms: Arc::clone(&last_beat_ms),
             beats: Arc::clone(&beats),
             alive: Arc::clone(&alive),
+            source_pulls: Arc::new(AtomicUsize::new(0)),
             stalled_at_beats: None,
         };
 
@@ -2116,5 +2231,204 @@ mod tests {
         last_beat_ms.store(0, Ordering::Relaxed);
         monitor.opened_at = Instant::now() - Duration::from_secs(1);
         assert!(!monitor.is_alive());
+    }
+
+    #[test]
+    fn stream_monitor_distinguishes_stalled_source_from_device_failure() {
+        struct StalledSource {
+            pulls_before_stall: usize,
+            pulls_after_stall: usize,
+            entered_stall: Option<mpsc::Sender<()>>,
+            release_stall: mpsc::Receiver<()>,
+        }
+
+        impl Iterator for StalledSource {
+            type Item = f32;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.pulls_before_stall > 0 {
+                    self.pulls_before_stall -= 1;
+                    return Some(0.25);
+                }
+                if let Some(entered) = self.entered_stall.take() {
+                    let _ = entered.send(());
+                    let _ = self.release_stall.recv();
+                }
+                if self.pulls_after_stall > 0 {
+                    self.pulls_after_stall -= 1;
+                    return Some(0.25);
+                }
+                None
+            }
+        }
+
+        impl Source for StalledSource {
+            fn current_frame_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> u16 {
+                1
+            }
+            fn sample_rate(&self) -> u32 {
+                FFMPEG_SAMPLE_RATE
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let (mixer_tx, mut mixer_rx) = dynamic_mixer::mixer::<f32>(1, FFMPEG_SAMPLE_RATE);
+        let mut monitor = StreamMonitor::attach_with(|hb| {
+            mixer_tx.add(hb);
+            true
+        });
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (vis_tx, _vis_rx) = mpsc::channel();
+        let source = VisualizerSource::new(
+            StalledSource {
+                pulls_before_stall: 8,
+                pulls_after_stall: 16,
+                entered_stall: Some(entered_tx),
+                release_stall: release_rx,
+            },
+            Arc::new(Mutex::new(FftProcessor::new(2048))),
+            vis_tx,
+            Arc::new(Mutex::new(false)),
+            Some(monitor.source_pulls()),
+        );
+        mixer_tx.add(source);
+
+        let keep_pulling = Arc::new(AtomicBool::new(true));
+        let keep_pulling_bg = Arc::clone(&keep_pulling);
+        let consumer = std::thread::spawn(move || {
+            while keep_pulling_bg.load(Ordering::Acquire) {
+                if mixer_rx.next().is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            mixer_rx
+        });
+
+        // Wait deterministically until the mixer thread is blocked inside StalledSource::next().
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("source should enter stall");
+        assert!(monitor.source_pulls().load(Ordering::Acquire) > 0);
+
+        // Even after heartbeat looks stale past STREAM_HEARTBEAT_STALE_MS, source starvation on a
+        // live mixer must not trigger a false device-disconnection alarm or probe delay.
+        monitor.last_beat_ms.store(0, Ordering::Relaxed);
+        monitor.opened_at = Instant::now() - Duration::from_millis(STREAM_HEARTBEAT_STALE_MS + 500);
+        let check_started = Instant::now();
+        assert!(monitor.is_alive());
+        assert!(check_started.elapsed() < Duration::from_millis(50));
+
+        // Unblock the stalled source and confirm normal heartbeat continues.
+        let beats_before_unblock = monitor.beats.load(Ordering::Acquire);
+        let _ = release_tx.send(());
+        let recover_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < recover_deadline {
+            if monitor.source_pulls().load(Ordering::Acquire) == 0
+                && monitor.beats.load(Ordering::Acquire) > beats_before_unblock
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(monitor.source_pulls().load(Ordering::Acquire), 0);
+        assert!(monitor.beats.load(Ordering::Acquire) > beats_before_unblock);
+        assert!(monitor.is_alive());
+
+        // Now simulate actual device callback failure (no source stall, callback stops pulling).
+        keep_pulling.store(false, Ordering::Release);
+        let mixer_rx = consumer.join().expect("consumer thread should stop cleanly");
+        monitor.last_beat_ms.store(0, Ordering::Relaxed);
+        monitor.opened_at = Instant::now() - Duration::from_secs(1);
+        assert!(!monitor.is_alive());
+
+        // Dropping the mixer (like cpal tearing down a disconnected device) marks alive = false.
+        drop(mixer_rx);
+        assert!(!monitor.is_alive());
+    }
+
+    #[test]
+    fn drop_worker_tears_down_slow_streams_without_blocking() {
+        struct SlowDrop {
+            entered_drop: mpsc::Sender<()>,
+            release_drop: mpsc::Receiver<()>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                let _ = self.entered_drop.send(());
+                let _ = self.release_drop.recv();
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut worker = DropWorker::new();
+
+        let started = Instant::now();
+        worker.enqueue(SlowDrop {
+            entered_drop: entered_tx,
+            release_drop: release_rx,
+            dropped: Arc::clone(&dropped),
+        });
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker should start dropping item");
+        assert!(!dropped.load(Ordering::Acquire));
+
+        release_tx.send(()).unwrap();
+        drop(worker);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ffmpeg_source_yields_silence_without_blocking_when_stalled() {
+        use std::collections::VecDeque;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 5 127.0.0.1 > nul"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+        let (_sample_tx, sample_rx) = mpsc::sync_channel::<Vec<f32>>(1);
+        let mut src = FfmpegPcmSource {
+            child,
+            sample_rx,
+            current_chunk: VecDeque::new(),
+            prebuffer: VecDeque::new(),
+            reader_done: Arc::new(AtomicBool::new(false)),
+            idle_since: None,
+            empty_polls: 0,
+            duration: None,
+        };
+
+        let started = Instant::now();
+        for _ in 0..256 {
+            assert_eq!(src.next(), Some(0.0));
+        }
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }
