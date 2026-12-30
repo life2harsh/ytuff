@@ -1065,7 +1065,12 @@ impl App {
         self.dispatch_normal_action(action, cfg, paths)
     }
 
+    #[cfg(test)]
     fn handle_help_key(&mut self, key: &KeyEvent) {
+        let _ = self.dispatch_help_key(key);
+    }
+
+    fn dispatch_help_key(&mut self, key: &KeyEvent) -> NormalActionOutcome {
         let action = self.keybindings.action_for_key(key);
         if key.code == KeyCode::Esc || matches!(action, Some(Action::Quit | Action::Help)) {
             self.show_help = false;
@@ -1079,10 +1084,44 @@ impl App {
             self.help_scroll = self.help_scroll.saturating_add(6).min(self.help_max_scroll);
         } else if key.code == KeyCode::PageUp {
             self.help_scroll = self.help_scroll.saturating_sub(6);
+        } else if action == Some(Action::MinimizeToTray) {
+            return NormalActionOutcome::MinimizeToTray;
         }
+        NormalActionOutcome::Handled
     }
 
+    fn dispatch_devices_key(&mut self, key: &KeyEvent) -> NormalActionOutcome {
+        let action = self.keybindings.action_for_key(key);
+        if key.code == KeyCode::Esc || action == Some(Action::AudioDevices) {
+            self.show_dev = false;
+            self.img.mark();
+        } else if action == Some(Action::Quit) {
+            return NormalActionOutcome::Quit;
+        } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
+            self.next_dev();
+        } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
+            self.prev_dev();
+        } else if key.code == KeyCode::Enter {
+            if let Some(i) = self.dev_st.selected() {
+                if let Some((name, _)) = self.devs.get(i) {
+                    let _ = self.pb.tx.send(PlaybackCommand::SwitchDevice(name.clone()));
+                    self.note(format!("device {}", name));
+                }
+            }
+            self.show_dev = false;
+            self.img.mark();
+        } else if action == Some(Action::MinimizeToTray) {
+            return NormalActionOutcome::MinimizeToTray;
+        }
+        NormalActionOutcome::Handled
+    }
+
+    #[cfg(test)]
     fn handle_folders_key(&mut self, key: &KeyEvent) -> bool {
+        matches!(self.dispatch_folders_key(key), NormalActionOutcome::Quit)
+    }
+
+    fn dispatch_folders_key(&mut self, key: &KeyEvent) -> NormalActionOutcome {
         let action = self.keybindings.action_for_key(key);
         if key.code == KeyCode::Esc {
             self.show_fld = false;
@@ -1111,13 +1150,79 @@ impl App {
             self.show_fld = false;
             self.img.mark();
         } else if action == Some(Action::Quit) {
-            return true;
+            return NormalActionOutcome::Quit;
         } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
             self.next_fld();
         } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
             self.prev_fld();
+        } else if action == Some(Action::MinimizeToTray) {
+            return NormalActionOutcome::MinimizeToTray;
         }
-        false
+        NormalActionOutcome::Handled
+    }
+
+    fn dispatch_lyrics_key(&mut self, key: &KeyEvent) -> NormalActionOutcome {
+        let action = self.keybindings.action_for_key(key);
+        if key.code == KeyCode::Esc || action == Some(Action::Lyrics) {
+            self.show_lyrics = false;
+            self.img.mark();
+        } else if action == Some(Action::Quit) {
+            return NormalActionOutcome::Quit;
+        } else if action == Some(Action::MinimizeToTray) {
+            return NormalActionOutcome::MinimizeToTray;
+        }
+        NormalActionOutcome::Handled
+    }
+
+    fn dispatch_input_key(&mut self, key: &KeyEvent) -> NormalActionOutcome {
+        match key.code {
+            KeyCode::Esc => {
+                self.inp = false;
+                self.qry.clear();
+                self.clear_suggestions();
+                self.img.mark();
+            }
+            KeyCode::Enter => self.search(),
+            KeyCode::Tab | KeyCode::Right if self.md == Mode::Sc => {
+                self.accept_suggestion();
+            }
+            KeyCode::Down if self.md == Mode::Sc => self.next_suggestion(),
+            KeyCode::Up if self.md == Mode::Sc => self.prev_suggestion(),
+            KeyCode::Backspace => {
+                self.qry.pop();
+                self.schedule_suggestions();
+            }
+            KeyCode::Char(c) => {
+                self.qry.push(c);
+                self.schedule_suggestions();
+            }
+            _ => {}
+        }
+        NormalActionOutcome::Handled
+    }
+
+    fn dispatch_key_press(
+        &mut self,
+        key: &KeyEvent,
+        cfg: &Arc<Mutex<AppConfig>>,
+        paths: &AppPaths,
+    ) -> NormalActionOutcome {
+        if self.show_help {
+            return self.dispatch_help_key(key);
+        }
+        if self.show_dev {
+            return self.dispatch_devices_key(key);
+        }
+        if self.show_fld {
+            return self.dispatch_folders_key(key);
+        }
+        if self.show_lyrics {
+            return self.dispatch_lyrics_key(key);
+        }
+        if self.inp {
+            return self.dispatch_input_key(key);
+        }
+        self.dispatch_normal_key(key, cfg, paths)
     }
 }
 
@@ -1328,104 +1433,7 @@ pub fn run_ui(
         if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
             match ev {
                 CEvent::Key(key) if key.kind == KeyEventKind::Press => {
-                    let action = if app.inp {
-                        None
-                    } else {
-                        app.keybindings.action_for_key(&key)
-                    };
-
-                    if !app.inp && action == Some(Action::MinimizeToTray) {
-                        match crate::tray::spawn_tray_process() {
-                            Ok(()) => break 'ui true,
-                            Err(err) => app.note(format!("tray error: {err}")),
-                        }
-                    }
-
-                    if app.show_help {
-                        app.handle_help_key(&key);
-                        continue;
-                    }
-
-                    if app.show_dev {
-                        if key.code == KeyCode::Esc || action == Some(Action::AudioDevices) {
-                            app.show_dev = false;
-                            app.img.mark();
-                        } else if action == Some(Action::Quit) {
-                            match shutdown_daemon_from_cfg(&cfg) {
-                                Ok(()) => break 'ui true,
-                                Err(err) => app.note(err),
-                            }
-                        } else if key.code == KeyCode::Down || action == Some(Action::MoveDown) {
-                            app.next_dev();
-                        } else if key.code == KeyCode::Up || action == Some(Action::MoveUp) {
-                            app.prev_dev();
-                        } else if key.code == KeyCode::Enter {
-                            if let Some(i) = app.dev_st.selected() {
-                                if let Some((name, _)) = app.devs.get(i) {
-                                    let _ = app
-                                        .pb
-                                        .tx
-                                        .send(PlaybackCommand::SwitchDevice(name.clone()));
-                                    app.note(format!("device {}", name));
-                                }
-                            }
-                            app.show_dev = false;
-                            app.img.mark();
-                        }
-                        continue;
-                    }
-
-                    if app.show_fld {
-                        if app.handle_folders_key(&key) {
-                            match shutdown_daemon_from_cfg(&cfg) {
-                                Ok(()) => break 'ui true,
-                                Err(err) => app.note(err),
-                            }
-                        }
-                        continue;
-                    }
-
-                    if app.show_lyrics {
-                        if key.code == KeyCode::Esc || action == Some(Action::Lyrics) {
-                            app.show_lyrics = false;
-                            app.img.mark();
-                        } else if action == Some(Action::Quit) {
-                            match shutdown_daemon_from_cfg(&cfg) {
-                                Ok(()) => break 'ui true,
-                                Err(err) => app.note(err),
-                            }
-                        }
-                        continue;
-                    }
-
-                    if app.inp {
-                        match key.code {
-                            KeyCode::Esc => {
-                                app.inp = false;
-                                app.qry.clear();
-                                app.clear_suggestions();
-                                app.img.mark();
-                            }
-                            KeyCode::Enter => app.search(),
-                            KeyCode::Tab | KeyCode::Right if app.md == Mode::Sc => {
-                                app.accept_suggestion();
-                            }
-                            KeyCode::Down if app.md == Mode::Sc => app.next_suggestion(),
-                            KeyCode::Up if app.md == Mode::Sc => app.prev_suggestion(),
-                            KeyCode::Backspace => {
-                                app.qry.pop();
-                                app.schedule_suggestions();
-                            }
-                            KeyCode::Char(c) => {
-                                app.qry.push(c);
-                                app.schedule_suggestions();
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-
-                    match app.dispatch_normal_key(&key, &cfg, &paths) {
+                    match app.dispatch_key_press(&key, &cfg, &paths) {
                         NormalActionOutcome::Handled => {}
                         NormalActionOutcome::Quit => match shutdown_daemon_from_cfg(&cfg) {
                             Ok(()) => break 'ui true,
@@ -3481,5 +3489,130 @@ mod tests {
             text.contains("Press H for Home, f to search, or sign in with w"),
             "expected remapped keys in empty-list hint:\n{text}"
         );
+    }
+
+    #[test]
+    fn folders_overlay_takes_plain_d_and_a_before_minimize_to_tray() {
+        // 1. With minimize_to_tray = "d", plain 'd' inside Folders removes the folder
+        //    instead of minimizing, Ctrl+d does neither, and 'd' outside Folders minimizes.
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value["keybindings"] = serde_json::json!({
+            "audio_devices": null,
+            "minimize_to_tray": "d"
+        });
+        let cfg_parsed = serde_json::from_value::<AppConfig>(value).unwrap();
+        assert!(cfg_parsed.keybindings.warnings().is_empty());
+        let (mut app, _rx) = test_app(cfg_parsed.keybindings.clone());
+        let cfg = Arc::new(Mutex::new(cfg_parsed));
+        let paths = AppPaths::discover();
+        app.core
+            .scan_paths
+            .lock()
+            .unwrap()
+            .extend([PathBuf::from("/music/one"), PathBuf::from("/music/two")]);
+        app.show_fld = true;
+        app.fld_st.select(Some(0));
+
+        let ctrl_d = app.dispatch_key_press(
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &cfg,
+            &paths,
+        );
+        assert_eq!(ctrl_d, NormalActionOutcome::Handled);
+        assert_eq!(app.core.scan_paths.lock().unwrap().len(), 2);
+
+        let plain_d_in_folders = app.dispatch_key_press(
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &cfg,
+            &paths,
+        );
+        assert_eq!(plain_d_in_folders, NormalActionOutcome::Handled);
+        assert_eq!(
+            *app.core.scan_paths.lock().unwrap(),
+            vec![PathBuf::from("/music/two")]
+        );
+
+        app.show_fld = false;
+        let plain_d_outside_folders = app.dispatch_key_press(
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &cfg,
+            &paths,
+        );
+        assert_eq!(plain_d_outside_folders, NormalActionOutcome::MinimizeToTray);
+
+        // 2. With minimize_to_tray = "a", plain 'a' inside Folders opens search-all
+        //    instead of minimizing, Ctrl+a does neither, and 'a' outside Folders minimizes.
+        let mut value_a = serde_json::to_value(AppConfig::default()).unwrap();
+        value_a["keybindings"] = serde_json::json!({
+            "add_to_queue": null,
+            "minimize_to_tray": "a"
+        });
+        let cfg_a_parsed = serde_json::from_value::<AppConfig>(value_a).unwrap();
+        assert!(cfg_a_parsed.keybindings.warnings().is_empty());
+        let (mut app2, _rx2) = test_app(cfg_a_parsed.keybindings.clone());
+        let cfg_a = Arc::new(Mutex::new(cfg_a_parsed));
+        app2.show_fld = true;
+
+        let ctrl_a = app2.dispatch_key_press(
+            &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &cfg_a,
+            &paths,
+        );
+        assert_eq!(ctrl_a, NormalActionOutcome::Handled);
+        assert!(app2.show_fld);
+        assert!(!app2.inp);
+
+        let plain_a_in_folders = app2.dispatch_key_press(
+            &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &cfg_a,
+            &paths,
+        );
+        assert_eq!(plain_a_in_folders, NormalActionOutcome::Handled);
+        assert!(!app2.show_fld);
+        assert!(app2.inp);
+
+        app2.inp = false;
+        let plain_a_outside_folders = app2.dispatch_key_press(
+            &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &cfg_a,
+            &paths,
+        );
+        assert_eq!(plain_a_outside_folders, NormalActionOutcome::MinimizeToTray);
+
+        // 3. With minimize_to_tray = "Ctrl+d", Ctrl+d inside Folders still minimizes
+        //    while plain 'd' still removes the selected folder.
+        let mut value_ctrl_d = serde_json::to_value(AppConfig::default()).unwrap();
+        value_ctrl_d["keybindings"] = serde_json::json!({
+            "minimize_to_tray": "Ctrl+d"
+        });
+        let cfg_ctrl_d_parsed = serde_json::from_value::<AppConfig>(value_ctrl_d).unwrap();
+        assert!(cfg_ctrl_d_parsed.keybindings.warnings().is_empty());
+        let (mut app3, _rx3) = test_app(cfg_ctrl_d_parsed.keybindings.clone());
+        let cfg_ctrl_d = Arc::new(Mutex::new(cfg_ctrl_d_parsed));
+        app3.core
+            .scan_paths
+            .lock()
+            .unwrap()
+            .extend([PathBuf::from("/music/one"), PathBuf::from("/music/two")]);
+        app3.show_fld = true;
+        app3.fld_st.select(Some(0));
+
+        let plain_d = app3.dispatch_key_press(
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            &cfg_ctrl_d,
+            &paths,
+        );
+        assert_eq!(plain_d, NormalActionOutcome::Handled);
+        assert_eq!(
+            *app3.core.scan_paths.lock().unwrap(),
+            vec![PathBuf::from("/music/two")]
+        );
+
+        let ctrl_d_tray = app3.dispatch_key_press(
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &cfg_ctrl_d,
+            &paths,
+        );
+        assert_eq!(ctrl_d_tray, NormalActionOutcome::MinimizeToTray);
     }
 }
