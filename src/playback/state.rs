@@ -582,9 +582,7 @@ impl PlayerState {
         effects.push(Effect::DropSink);
 
         if !self.has_stream_handle || self.missing_device_since.is_some() {
-            if self.missing_device_since.is_some() {
-                self.waiting_for_output_recovery = true;
-            }
+            self.waiting_for_output_recovery = true;
             effects.push(Effect::Message(
                 "No audio output available; waiting for another device".to_string(),
             ));
@@ -893,7 +891,9 @@ impl PlayerState {
                 &mut self.missing_device_since,
                 now,
             );
-            if device_lost || (dead_stream && !devices.is_empty()) {
+            if (device_lost && (self.has_stream_handle || !devices.is_empty()))
+                || (dead_stream && !devices.is_empty())
+            {
                 self.missing_device_since = None;
                 let previous_device_name = self.current_device_name.clone();
                 let (saved_position, was_playing) = self.begin_output_rebuild(now, core);
@@ -1771,5 +1771,148 @@ mod tests {
             .apply(Event::Resume(now + Duration::from_secs(5)), &core2)
             .iter()
             .any(|e| matches!(e, Effect::Prepare { id, offset: 0, .. } if id == "yt2")));
+    }
+
+    #[test]
+    fn unplug_only_device_wait_then_next_and_replug_resumes_playback() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120), local_track("b", 120)]);
+        core.enqueue("b".to_string());
+        let mut state = PlayerState::new(false, true, Some("Headphones".to_string()));
+        let now = Instant::now();
+
+        start_and_prepare(&mut state, &core, "a", 120, now);
+
+        // Unplug the only output device and wait past the 2s grace period (5s total).
+        let t_unplug = now + Duration::from_secs(10);
+        assert!(state
+            .apply(
+                Event::Tick {
+                    now: t_unplug,
+                    sink_empty: false,
+                    available_devices: Some(vec![]),
+                    stream_alive: false,
+                },
+                &core,
+            )
+            .is_empty());
+
+        let t_lost = t_unplug + OUTPUT_DEVICE_MISSING_GRACE;
+        let recover = state.apply(
+            Event::Tick {
+                now: t_lost,
+                sink_empty: false,
+                available_devices: Some(vec![]),
+                stream_alive: false,
+            },
+            &core,
+        );
+        assert_eq!(
+            recover,
+            vec![Effect::RecoverOutput {
+                previous_device: Some("Headphones".to_string()),
+                saved_pos: 12,
+                was_playing: true,
+            }]
+        );
+        state.mark_output_unavailable();
+        assert!(!state.has_stream_handle);
+        assert!(state.missing_device_since.is_none());
+
+        // Press Next 5s after unplugging: must preserve waiting_for_output_recovery so the loop
+        // keeps polling instead of going to sleep.
+        let next_effects = state.apply(Event::Next, &core);
+        assert_eq!(core.cur_id().as_deref(), Some("b"));
+        assert!(next_effects.contains(&Effect::DropSink));
+        assert!(next_effects.contains(&Effect::Message(
+            "No audio output available; waiting for another device".to_string()
+        )));
+        assert!(state.waiting_for_output_recovery);
+        assert!(state.needs_polling());
+        assert!(!state.is_paused);
+
+        // While still unplugged, ticks must keep recovery pending without sleeping.
+        let t_still_out = t_unplug + Duration::from_secs(6);
+        assert!(state
+            .apply(
+                Event::Tick {
+                    now: t_still_out,
+                    sink_empty: false,
+                    available_devices: Some(vec![]),
+                    stream_alive: false,
+                },
+                &core,
+            )
+            .is_empty());
+        assert!(state.needs_polling());
+
+        // Reconnect the device: recovery must rebuild output and start playing track "b".
+        let t_replug = t_unplug + Duration::from_secs(7);
+        let replug = state.apply(
+            Event::Tick {
+                now: t_replug,
+                sink_empty: false,
+                available_devices: Some(vec!["Headphones".to_string()]),
+                stream_alive: false,
+            },
+            &core,
+        );
+        assert_eq!(
+            replug,
+            vec![Effect::RecoverOutput {
+                previous_device: None,
+                saved_pos: 0,
+                was_playing: true,
+            }]
+        );
+        state.finish_output_rebuild("Headphones".to_string(), Some(120), true, false, t_replug);
+        assert!(!state.is_paused);
+        assert!(state.has_sink);
+        assert!(!state.needs_polling());
+        assert_eq!(core.cur_id().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn start_without_output_device_play_then_connect_starts_playback() {
+        let core = Core::new();
+        core.put_tracks(vec![local_track("a", 120)]);
+        let mut state = PlayerState::new(false, false, None);
+        let now = Instant::now();
+        assert!(state.needs_polling());
+
+        let play = state.apply(
+            Event::PlayTrack("a".to_string(), TrackStartMode::Direct),
+            &core,
+        );
+        assert_eq!(core.cur_id().as_deref(), Some("a"));
+        assert!(play.contains(&Effect::Message(
+            "No audio output available; waiting for another device".to_string()
+        )));
+        assert!(state.waiting_for_output_recovery);
+        assert!(state.needs_polling());
+        assert!(!state.is_paused);
+
+        let t_connect = now + Duration::from_secs(2);
+        let connect = state.apply(
+            Event::Tick {
+                now: t_connect,
+                sink_empty: false,
+                available_devices: Some(vec!["Speakers".to_string()]),
+                stream_alive: false,
+            },
+            &core,
+        );
+        assert_eq!(
+            connect,
+            vec![Effect::RecoverOutput {
+                previous_device: None,
+                saved_pos: 0,
+                was_playing: true,
+            }]
+        );
+        state.finish_output_rebuild("Speakers".to_string(), Some(120), true, false, t_connect);
+        assert!(!state.is_paused);
+        assert!(state.has_sink);
+        assert!(!state.needs_polling());
     }
 }

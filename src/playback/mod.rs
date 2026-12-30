@@ -1728,9 +1728,7 @@ impl AudioDriver {
             .as_ref()
             .filter(|_| self.state.missing_device_since.is_none())
         else {
-            if self.state.missing_device_since.is_some() {
-                self.state.mark_output_unavailable();
-            }
+            self.state.mark_output_unavailable();
             self.msg_tx
                 .send("No audio output available; waiting for another device".to_string())
                 .ok();
