@@ -10,15 +10,20 @@ TUI client in `attach.rs`.
 |---|---|---|
 | Linux | `$XDG_RUNTIME_DIR/ytuff/daemon.sock` (or `/tmp/ytuff-<uid>/daemon.sock` without `XDG_RUNTIME_DIR`) | Socket mode `0600`, directory `0700` and owned by the user (a directory someone else created is refused). The daemon also checks the peer's uid (`SO_PEERCRED`). |
 | macOS / BSD | `$TMPDIR/ytuff/daemon.sock` | Same file modes; `$TMPDIR` is already per user. |
-| Windows | `\\.\pipe\ytuff-daemon-<user SID>` | DACL `D:P(A;;GA;;;<user SID>)`: only that user, no read access for Everyone. Remote clients are rejected. |
+| Windows | `\\.\pipe\ytuff-daemon-<user SID>` | Owned by the user, DACL `D:P(A;;GA;;;<user SID>)`: only that user, no read access for Everyone. Remote clients are rejected. |
 
-Each user gets their own daemon. There is no TCP port any more; `daemon_addr` in old
+The client checks the other end too, before it reads the token or sends anything: the
+daemon's uid on Linux, the pipe's owner on Windows. The names above are predictable, so
+another user could be listening there first.
+
+Each user gets their own daemon, and only one: it holds a lock on `daemon.lock` (next to the
+token) from before it touches the socket until after it has removed it. There is no TCP port any more; `daemon_addr` in old
 configs is ignored, and `ensure_daemon` asks a pre-v2 daemon on `127.0.0.1:38185` to quit
 so two daemons don't play at once.
 
-On start the daemon writes a random 256-bit token (hex) next to the socket
+On start, before listening, the daemon writes a random 256-bit token (hex) next to the socket
 (`daemon.token`, mode `0600`), or to `%LOCALAPPDATA%\ytuff\daemon.token` on Windows, and
-deletes it on shutdown.
+deletes it on shutdown, before the socket.
 
 ## Framing
 
@@ -80,7 +85,8 @@ gets a `queue` id it can't resolve should send one `status` request and rebuild 
 
 ### One-shot use (CLI)
 
-CLI commands connect, do the handshake, send a single request with `id` 1, read frames
+CLI commands connect (starting the daemon if nothing is listening), do the handshake, send a
+single request with `id` 1, read frames
 until the matching response, and disconnect. The whole exchange is bounded by 30 s.
 
 ## Edge cases
@@ -90,8 +96,10 @@ until the matching response, and disconnect. The whole exchange is bounded by 30
   never holds up the daemon or other clients. Its queue isn't bounded; it catches up when it
   reads again.
 - **Client disconnects:** its subscription is removed.
-- **Daemon crash:** the next daemon finds the leftover socket, sees that nothing answers on
-  it, and replaces it and the token.
+- **Daemon crash:** the OS drops its lock, and the next daemon replaces the leftover socket
+  and token. If several start at once, only the one that gets the lock does.
+- **Not running** means that connecting failed because nothing listens. If a daemon refuses
+  the client or its token can't be read, `status`, `shutdown` and the rest report that error.
 
 ## Diagnostics
 

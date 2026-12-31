@@ -1484,7 +1484,7 @@ fn clear_terminal_screen() -> io::Result<()> {
 }
 
 fn shutdown_daemon() -> Result<(), String> {
-    crate::daemon::shutdown_and_wait(Duration::from_secs(3)).map_err(|err| err.to_string())
+    crate::daemon::shutdown_and_wait(Duration::from_secs(3)).map_err(|err| format!("{err:#}"))
 }
 
 fn apply_auth_session(

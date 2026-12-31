@@ -573,6 +573,7 @@ fn show_status(json: bool) -> Result<()> {
                 .ok_or_else(|| anyhow!("Daemon returned no status payload"))?;
             print_json_or_text(&status, json, || format_status(&status))
         }
+        Err(err) if !crate::ipc::is_not_running(&err) => Err(err),
         Err(_) => print_json_or_text(
             &serde_json::json!({
                 "running": false,
@@ -1178,12 +1179,13 @@ fn shutdown_daemon() -> Result<()> {
             println!("daemon stopped");
             Ok(())
         }
-        Err(err) => Err(anyhow!("Could not stop daemon: {err}")),
+        Err(err) => Err(anyhow!("Could not stop daemon: {err:#}")),
     }
 }
 
 fn daemon_stats() -> Result<()> {
-    let response = send_request(&RpcRequest::Stats).context("daemon is not running")?;
+    let response =
+        send_request(&RpcRequest::Stats).context("Could not read the daemon's counters")?;
     println!("{}", response.message);
     Ok(())
 }
@@ -1195,7 +1197,7 @@ fn daemon_events() -> Result<()> {
     let client = DaemonClient::connect(move |signal| {
         let _ = tx.send(signal);
     })
-    .context("daemon is not running")?;
+    .context("Could not subscribe to the daemon")?;
     client.request(&RpcRequest::Subscribe)?;
     let mut out = std::io::stdout().lock();
     for signal in rx {
@@ -1231,8 +1233,7 @@ fn playlist_tracks(runtime: &Runtime, name: &str) -> Result<Vec<Track>> {
 }
 
 fn send_daemon(runtime: &Runtime, request: &RpcRequest) -> Result<crate::daemon::RpcResponse> {
-    daemon::ensure_daemon(&runtime.paths)?;
-    send_request(request)
+    daemon::send_request_to_daemon(&runtime.paths, request)
 }
 
 fn simple_request(runtime: &Runtime, request: &RpcRequest, message: &str) -> Result<()> {

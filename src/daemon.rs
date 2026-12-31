@@ -189,6 +189,8 @@ struct SharedState {
     playback_message: Arc<Mutex<Option<String>>>,
     sleep_deadline: Arc<Mutex<Option<Instant>>>,
     shutdown: Arc<AtomicBool>,
+    /// Tells `run_daemon` to return (`Ok`), or that accepting failed.
+    exit_tx: Sender<Result<()>>,
     hub: Mutex<EventHub>,
     stats: DaemonStats,
     endpoint: Endpoint,
@@ -261,10 +263,13 @@ pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
     let devices = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
     let playback_message = Arc::new(Mutex::new(None::<String>));
 
-    // claim the per-user endpoint before anything can talk to us, then publish a token
     let endpoint = Endpoint::current()?;
-    let listener = endpoint.listen()?;
-    let token = ipc::write_new_token(&endpoint.token_file)?;
+    let ipc::Claim {
+        listener,
+        token,
+        lock,
+    } = endpoint.claim()?;
+    let (exit_tx, exit_rx) = mpsc::channel();
 
     let state = SharedState {
         paths: paths.clone(),
@@ -283,6 +288,7 @@ pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
         playback_message,
         sleep_deadline: Arc::new(Mutex::new(None)),
         shutdown: Arc::new(AtomicBool::new(false)),
+        exit_tx,
         hub: Mutex::new(EventHub::default()),
         stats: DaemonStats::default(),
         endpoint,
@@ -302,30 +308,30 @@ pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
     start_runtime_monitor(state.clone());
     start_event_watcher(state.clone());
 
-    let mut next_connection = 0u64;
-    let result = loop {
-        if state.shutdown.load(Ordering::Relaxed) {
-            break Ok(());
-        }
-        match listener.accept() {
-            Ok(stream) => {
-                next_connection += 1;
-                let id = next_connection;
-                let state = state.clone();
-                thread::spawn(move || {
-                    let _ = handle_connection(stream, id, &state);
-                });
+    // accept blocks, so a client is served the moment it connects; the thread ends with
+    // the process
+    let accept_state = state.clone();
+    thread::spawn(move || {
+        for id in 1u64.. {
+            let state = accept_state.clone();
+            match listener.accept() {
+                Ok(stream) => {
+                    thread::spawn(move || {
+                        let _ = handle_connection(stream, id, &state);
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => {
+                    let _ = state.exit_tx.send(Err(err.into()));
+                    break;
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => break Err(err.into()),
         }
-    };
+    });
 
-    // release the endpoint first, so once clients stop reaching us a new daemon can start
-    drop(listener); // also removes the socket file on Unix
-    let _ = std::fs::remove_file(&state.endpoint.token_file);
+    let result = exit_rx.recv().unwrap_or(Ok(()));
+    state.shutdown.store(true, Ordering::Relaxed);
+    state.endpoint.release(lock);
     result
 }
 
@@ -333,14 +339,29 @@ pub fn run_daemon(paths: AppPaths, config: AppConfig) -> Result<()> {
 /// response, disconnect. Fails if the daemon isn't running or doesn't answer in time.
 pub fn send_request(request: &RpcRequest) -> Result<RpcResponse> {
     let request = request.clone();
+    accepted(bounded(move || {
+        exchange(Endpoint::current()?.connect()?, request)
+    })?)
+}
+
+/// Like [`send_request`], but starts the daemon first if it isn't running.
+pub fn send_request_to_daemon(paths: &AppPaths, request: &RpcRequest) -> Result<RpcResponse> {
+    let conn = connect_or_start(paths)?;
+    let request = request.clone();
+    accepted(bounded(move || exchange(conn, request))?)
+}
+
+/// Runs `work` with a time limit: the pipe/socket API has no read timeout.
+fn bounded<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     let (tx, rx) = mpsc::channel();
-    // the pipe/socket API has no read timeout, so bound the whole exchange instead
     thread::spawn(move || {
-        let _ = tx.send(one_shot(request));
+        let _ = tx.send(work());
     });
-    let response = rx
-        .recv_timeout(RPC_IO_TIMEOUT)
-        .map_err(|_| anyhow!("Daemon did not answer within {}s", RPC_IO_TIMEOUT.as_secs()))??;
+    rx.recv_timeout(RPC_IO_TIMEOUT)
+        .map_err(|_| anyhow!("Daemon did not answer within {}s", RPC_IO_TIMEOUT.as_secs()))?
+}
+
+fn accepted(response: RpcResponse) -> Result<RpcResponse> {
     if response.ok {
         Ok(response)
     } else {
@@ -348,8 +369,7 @@ pub fn send_request(request: &RpcRequest) -> Result<RpcResponse> {
     }
 }
 
-fn one_shot(request: RpcRequest) -> Result<RpcResponse> {
-    let mut conn = Endpoint::current()?.connect()?;
+fn exchange(mut conn: ipc::Connection, request: RpcRequest) -> Result<RpcResponse> {
     ipc::write_frame(&mut conn.writer, &ClientFrame { id: 1, request })?;
     loop {
         match ipc::read_frame::<_, ServerFrame>(&mut conn.reader)? {
@@ -434,10 +454,41 @@ impl DaemonClient {
     }
 }
 
-pub fn ensure_daemon(_paths: &AppPaths) -> Result<()> {
-    if send_request(&RpcRequest::Ping).is_ok() {
-        return Ok(());
+pub fn ensure_daemon(paths: &AppPaths) -> Result<()> {
+    connect_or_start(paths).map(|_| ())
+}
+
+/// An authenticated connection to the daemon, starting it if nothing is listening.
+fn connect_or_start(_paths: &AppPaths) -> Result<ipc::Connection> {
+    let connect = || bounded(|| Endpoint::current()?.connect());
+
+    // something that listens but can't be used may just be a daemon on its way out
+    let give_up = Instant::now() + Duration::from_secs(2);
+    loop {
+        match connect() {
+            Ok(conn) => return Ok(conn),
+            Err(err) if ipc::is_not_running(&err) => break,
+            Err(err) if Instant::now() >= give_up => {
+                return Err(err.context("A daemon is running but can't be used"))
+            }
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
     }
+    spawn_daemon()?;
+
+    let mut last_error = None;
+    for _ in 0..30 {
+        thread::sleep(Duration::from_millis(150));
+        match connect() {
+            Ok(conn) => return Ok(conn),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    let err = last_error.unwrap_or_else(|| anyhow!("no connection attempt was made"));
+    Err(err.context("Daemon did not become ready in time"))
+}
+
+fn spawn_daemon() -> Result<()> {
     stop_legacy_tcp_daemon();
 
     let exe = std::env::current_exe().context("Could not resolve current executable")?;
@@ -455,15 +506,7 @@ pub fn ensure_daemon(_paths: &AppPaths) -> Result<()> {
     }
 
     cmd.spawn().context("Could not spawn daemon")?;
-
-    for _ in 0..30 {
-        thread::sleep(Duration::from_millis(150));
-        if send_request(&RpcRequest::Ping).is_ok() {
-            return Ok(());
-        }
-    }
-
-    Err(anyhow!("Daemon did not become ready in time"))
+    Ok(())
 }
 
 /// A daemon from before the v2 protocol still listens on TCP and would keep playing
@@ -480,26 +523,26 @@ fn stop_legacy_tcp_daemon() {
     }
 }
 
+/// Asks the daemon to quit and waits until nothing listens on the endpoint any more.
+/// A daemon that refuses us or can't be used is an error, not "stopped".
 pub fn shutdown_and_wait(timeout: Duration) -> Result<()> {
-    match send_request(&RpcRequest::Shutdown) {
-        Ok(_) => {}
-        Err(err) => {
-            if send_request(&RpcRequest::Ping).is_err() {
-                return Ok(());
-            }
-            return Err(err);
-        }
-    }
+    let (refused, timeout) = match send_request(&RpcRequest::Shutdown) {
+        Ok(_) => (None, timeout),
+        Err(err) if ipc::is_not_running(&err) => return Ok(()),
+        // unless it is already on its way out
+        Err(err) => (Some(err), timeout.min(Duration::from_secs(1))),
+    };
 
+    let endpoint = Endpoint::current()?;
     let deadline = Instant::now() + timeout;
     loop {
-        if send_request(&RpcRequest::Ping).is_err() {
+        if matches!(endpoint.connect_raw(), Err(err) if ipc::is_not_running(&err)) {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(anyhow!("Daemon did not stop in time"));
+            return Err(refused.unwrap_or_else(|| anyhow!("Daemon did not stop in time")));
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -548,7 +591,9 @@ fn handle_connection(stream: Stream, conn_id: u64, state: &Arc<SharedState>) -> 
         }
     });
 
+    let mut shutdown = false;
     while let Ok(Some(frame)) = ipc::read_frame::<_, ClientFrame>(&mut reader) {
+        shutdown = matches!(frame.request, RpcRequest::Shutdown);
         let subscribe = matches!(frame.request, RpcRequest::Subscribe);
         let response = respond(frame.request, state);
         if tx
@@ -558,6 +603,9 @@ fn handle_connection(stream: Stream, conn_id: u64, state: &Arc<SharedState>) -> 
             })
             .is_err()
         {
+            break;
+        }
+        if shutdown {
             break;
         }
         if subscribe {
@@ -574,7 +622,18 @@ fn handle_connection(stream: Stream, conn_id: u64, state: &Arc<SharedState>) -> 
         .subscribers
         .retain(|(id, _)| *id != conn_id);
     drop(tx);
+    if shutdown {
+        // exit once the answer is out, but don't let a client that never reads it stop us
+        let exit_tx = state.exit_tx.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(1));
+            let _ = exit_tx.send(Ok(()));
+        });
+    }
     let _ = writer.join();
+    if shutdown {
+        let _ = state.exit_tx.send(Ok(()));
+    }
     Ok(())
 }
 
