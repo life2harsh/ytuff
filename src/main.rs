@@ -413,7 +413,7 @@ impl Runtime {
     }
 
     fn make_client(&self) -> Result<SoundCloudClient> {
-        let mut client = SoundCloudClient::new(Ql::parse(&self.cfg.quality));
+        let client = SoundCloudClient::new(Ql::parse(&self.cfg.quality));
         client.set_cookie_header(self.cfg.cookie_header()?);
         client.set_auth_user(self.cfg.youtube_auth_user.clone());
         Ok(client)
@@ -451,14 +451,14 @@ impl Runtime {
 
     fn resolve_track(&self, input: &str) -> Result<Track> {
         let core = self.build_core();
-        let mut client = self.make_client()?;
-        resolve::resolve_input(&core, &mut client, input)
+        let client = self.make_client()?;
+        resolve::resolve_input(&core, &client, input)
     }
 }
 
 fn resolve_remote_collection(runtime: &Runtime, input: &str) -> Result<RemoteCollection> {
     let browse_id = remote_browse_id(input).ok_or_else(|| anyhow!("not a remote collection"))?;
-    let mut client = runtime.make_client()?;
+    let client = runtime.make_client()?;
     let (title, items) = client.browse_page(&browse_id, 200)?;
     let tracks = items
         .into_iter()
@@ -542,8 +542,8 @@ fn run_tui(runtime: &Runtime) -> Result<()> {
     let _native_stderr = redirect_native_stderr(&runtime.paths);
     daemon::ensure_daemon(&runtime.paths)?;
     let core = runtime.build_core();
-    let ui_client = Arc::new(Mutex::new(runtime.make_client()?));
-    let playback_client = Arc::new(Mutex::new(runtime.make_client()?));
+    let ui_client = Arc::new(runtime.make_client()?);
+    let playback_client = Arc::new(runtime.make_client()?);
     let shared_cfg = Arc::new(Mutex::new(runtime.cfg.clone()));
     let playback =
         attach::start_daemon_playback_proxy(core.clone(), runtime.cfg.daemon_addr.clone());
@@ -581,7 +581,7 @@ fn search_tracks(runtime: &Runtime, query: &str, limit: usize, json: bool) -> Re
     let core = runtime.build_core();
     let local = resolve::local_search(&core, query, limit);
     let remote_limit = limit.saturating_sub(local.len()).max(1);
-    let mut client = runtime.make_client()?;
+    let client = runtime.make_client()?;
     let youtube = client.search(query, remote_limit)?;
     let results = SearchResults { local, youtube };
 
@@ -628,7 +628,7 @@ fn like_command(runtime: &Runtime, input: Option<&str>) -> Result<()> {
         .remote_video_id()
         .ok_or_else(|| anyhow!("Only YouTube tracks can be liked on YouTube Music"))?;
 
-    let mut client = runtime.make_client()?;
+    let client = runtime.make_client()?;
     client.like_song(video_id)?;
     println!("liked '{}' on YouTube Music", track.title);
     Ok(())
@@ -759,9 +759,9 @@ fn playlist_command(runtime: &Runtime, command: &PlaylistCommand, json: bool) ->
             let out_dir = output
                 .clone()
                 .unwrap_or_else(|| runtime.cfg.effective_downloads_dir(&runtime.paths));
-            let mut client = runtime.make_client()?;
+            let client = runtime.make_client()?;
             for track in &tracks {
-                let path = download_track(track, &mut client, (*format).into(), &out_dir)?;
+                let path = download_track(track, &client, (*format).into(), &out_dir)?;
                 println!("{}", path.display());
             }
             Ok(())
@@ -805,17 +805,17 @@ fn download_input(
         .unwrap_or_else(|| runtime.cfg.effective_downloads_dir(&runtime.paths));
 
     if let Ok(collection) = resolve_remote_collection(runtime, input) {
-        let mut client = runtime.make_client()?;
+        let client = runtime.make_client()?;
         for track in &collection.tracks {
-            let path = download_track(track, &mut client, format, &out_dir)?;
+            let path = download_track(track, &client, format, &out_dir)?;
             println!("{}", path.display());
         }
         return Ok(());
     }
 
     let track = runtime.resolve_track(input)?;
-    let mut client = runtime.make_client()?;
-    let path = download_track(&track, &mut client, format, &out_dir)?;
+    let client = runtime.make_client()?;
+    let path = download_track(&track, &client, format, &out_dir)?;
     println!("{}", path.display());
     Ok(())
 }
@@ -882,7 +882,7 @@ fn auth_command(runtime: &mut Runtime, command: &AuthCommand, json: bool) -> Res
             println!("opening the YouTube Music login window...");
             let session = youtube_login_window(&runtime.paths)?;
 
-            let mut client = SoundCloudClient::new(Ql::parse(&runtime.cfg.quality));
+            let client = SoundCloudClient::new(Ql::parse(&runtime.cfg.quality));
             client.set_cookie_header(Some(session.cookie_header.clone()));
             client.set_auth_user(session.auth_user.clone());
             let state = client.login()?;

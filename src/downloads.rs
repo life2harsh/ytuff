@@ -24,7 +24,7 @@ impl DownloadFormat {
 
 pub fn download_track(
     track: &Track,
-    client: &mut SoundCloudClient,
+    client: &SoundCloudClient,
     format: DownloadFormat,
     output_dir: &Path,
 ) -> Result<PathBuf> {
@@ -39,7 +39,7 @@ pub fn download_track(
     }
 
     let stream = client.stream(track)?;
-    let bytes = client.download_stream(&stream.url, &stream.headers)?;
+    let bytes = client.download_stream(&stream)?;
 
     match format {
         DownloadFormat::M4a => {
