@@ -1105,6 +1105,16 @@ fn start_playback_state_monitor(
     });
 }
 
+/// Clears the sleep timer if it has run out, under a single lock.
+fn take_expired(deadline: &Mutex<Option<Instant>>) -> bool {
+    let mut deadline = deadline.lock().unwrap();
+    let expired = deadline.is_some_and(|at| Instant::now() >= at);
+    if expired {
+        *deadline = None;
+    }
+    expired
+}
+
 fn start_runtime_monitor(state: Arc<SharedState>) {
     thread::spawn(move || {
         let mut last_track_id = None::<String>;
@@ -1114,11 +1124,8 @@ fn start_runtime_monitor(state: Arc<SharedState>) {
                 break;
             }
 
-            if let Some(deadline) = *state.sleep_deadline.lock().unwrap() {
-                if Instant::now() >= deadline {
-                    let _ = state.pb_tx.send(PlaybackCommand::Stop);
-                    *state.sleep_deadline.lock().unwrap() = None;
-                }
+            if take_expired(&state.sleep_deadline) {
+                let _ = state.pb_tx.send(PlaybackCommand::Stop);
             }
 
             let current = state.core.cur_id().and_then(|id| state.core.track(&id));
@@ -1400,6 +1407,96 @@ mod tests {
             kinds(&diff_events(Some(&before), &after, lookup)),
             ["position", "settings", "devices", "message"]
         );
+    }
+
+    #[test]
+    fn shutdown_works_after_the_sleep_timer_fires() {
+        let limit = Duration::from_secs(10);
+        let id = format!("ytuff-sleep-{}", std::process::id());
+        let dir = std::env::temp_dir().join(&id);
+        let _ = std::fs::remove_dir_all(&dir);
+        let endpoint = Endpoint {
+            #[cfg(unix)]
+            socket: dir.join("daemon.sock"),
+            #[cfg(windows)]
+            pipe: id,
+            token_file: dir.join("daemon.token"),
+            lock_file: dir.join("daemon.lock"),
+        };
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            data_dir: dir.clone(),
+            cache_dir: dir.clone(),
+            config_file: dir.join("config.json"),
+            playlists_file: dir.join("playlists.json"),
+            lyrics_dir: dir.join("lyrics"),
+            downloads_dir: dir.join("downloads"),
+        };
+        let claim = endpoint.claim().unwrap();
+        let (pb_tx, pb_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let state = Arc::new(SharedState {
+            paths: paths.clone(),
+            core: Core::new(),
+            sc: Arc::new(SoundCloudClient::new(Ql::Med)),
+            pb_tx,
+            position: Arc::default(),
+            repeat_mode: Arc::new(Mutex::new(RepeatMode::Off)),
+            shuffle_on: Arc::default(),
+            volume: Arc::new(Mutex::new(1.0)),
+            devices: Arc::default(),
+            cfg: Arc::new(Mutex::new(AppConfig::default())),
+            auth_reload: Mutex::new(()),
+            lyrics: LyricsClient::new(paths),
+            current_lyrics: Arc::default(),
+            playback_message: Arc::default(),
+            sleep_deadline: Arc::default(),
+            shutdown: Arc::default(),
+            exit_tx,
+            hub: Mutex::default(),
+            stats: DaemonStats::default(),
+            endpoint: endpoint.clone(),
+            token: claim.token,
+        });
+        start_runtime_monitor(state.clone());
+        start_event_watcher(state.clone());
+
+        let (listener, server) = (claim.listener, state.clone());
+        thread::spawn(move || {
+            let stream = listener.accept().unwrap();
+            let _ = handle_connection(stream, 1, &server);
+        });
+        // like the TUI: subscribed, and sending its requests on the same connection
+        let (answer_tx, answers) = mpsc::channel();
+        let mut conn = endpoint.connect().unwrap();
+        thread::spawn(move || {
+            while let Ok(Some(frame)) = ipc::read_frame::<_, ServerFrame>(&mut conn.reader) {
+                if let ServerFrame::Response { id, response } = frame {
+                    let _ = answer_tx.send((id, response.ok));
+                }
+            }
+        });
+        let mut request = |id, request| {
+            ipc::write_frame(&mut conn.writer, &ClientFrame { id, request }).unwrap();
+        };
+
+        request(1, RpcRequest::Subscribe);
+        assert_eq!(answers.recv_timeout(limit), Ok((1, true)));
+        request(2, RpcRequest::SetSleep { minutes: Some(0) });
+        assert_eq!(answers.recv_timeout(limit), Ok((2, true)));
+        assert!(matches!(
+            pb_rx.recv_timeout(limit),
+            Ok(PlaybackCommand::Stop)
+        ));
+        thread::sleep(Duration::from_millis(100)); // let the timer thread finish that round
+
+        request(3, RpcRequest::Shutdown);
+        assert_eq!(answers.recv_timeout(limit), Ok((3, true)));
+        assert!(matches!(exit_rx.recv_timeout(limit), Ok(Ok(()))));
+        assert!(state.sleep_deadline.lock().unwrap().is_none());
+
+        endpoint.release(claim.lock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
