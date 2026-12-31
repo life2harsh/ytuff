@@ -43,6 +43,7 @@ const FFMPEG_RECV_TIMEOUT: Duration = Duration::from_millis(100);
 const FFMPEG_BUFFER_CHUNKS: usize = 32;
 const PLAYBACK_FINISH_DEBOUNCE: Duration = Duration::from_millis(500);
 const OUTPUT_DEVICE_MISSING_GRACE: Duration = Duration::from_secs(2);
+const DEVICE_SCAN_INTERVAL: Duration = Duration::from_millis(750);
 
 #[allow(dead_code)]
 pub enum PlaybackCommand {
@@ -1528,6 +1529,22 @@ fn list_output_device_names(host: &rodio::cpal::Host) -> Vec<String> {
     names
 }
 
+/// Lists the output devices every [`DEVICE_SCAN_INTERVAL`] on its own thread. On Windows a
+/// scan can take most of a second, and on the playback thread it would hold up every command.
+fn watch_output_devices() -> Receiver<Vec<String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let host = rodio::cpal::default_host();
+        loop {
+            thread::sleep(DEVICE_SCAN_INTERVAL);
+            if tx.send(list_output_device_names(&host)).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 fn open_output_stream_for_device(
     device: &rodio::cpal::Device,
 ) -> anyhow::Result<(OutputStream, OutputStreamHandle, String)> {
@@ -1893,7 +1910,7 @@ pub fn start_audio_thread(
         let mut last_finished_track_id: Option<String> = None;
         let mut preparing_track_id: Option<String> = None;
         let mut waiting_for_output_recovery = stream_handle.is_none();
-        let mut last_device_check = Instant::now();
+        let device_names_rx = watch_output_devices();
         let mut empty_sink_since = None::<Instant>;
         let mut missing_device_since = None::<Instant>;
 
@@ -1957,10 +1974,7 @@ pub fn start_audio_thread(
                 session.sync(track.as_ref(), current_pos, is_playing, volume);
             }
 
-            if last_device_check.elapsed() >= Duration::from_millis(750) {
-                last_device_check = Instant::now();
-
-                let available_devices = list_output_device_names(&host);
+            if let Some(available_devices) = device_names_rx.try_iter().last() {
                 let needs_output_recovery = output_recovery_needed(
                     stream_handle.is_some(),
                     current_device_name.as_deref(),

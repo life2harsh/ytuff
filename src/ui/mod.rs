@@ -1435,7 +1435,7 @@ pub fn run_ui(
                 CEvent::Key(key) if key.kind == KeyEventKind::Press => {
                     match app.dispatch_key_press(&key, &cfg, &paths) {
                         NormalActionOutcome::Handled => {}
-                        NormalActionOutcome::Quit => match shutdown_daemon_from_cfg(&cfg) {
+                        NormalActionOutcome::Quit => match shutdown_daemon() {
                             Ok(()) => break 'ui true,
                             Err(err) => app.note(err),
                         },
@@ -1483,9 +1483,8 @@ fn clear_terminal_screen() -> io::Result<()> {
     )
 }
 
-fn shutdown_daemon_from_cfg(cfg: &Arc<Mutex<AppConfig>>) -> Result<(), String> {
-    let addr = cfg.lock().unwrap().daemon_addr.clone();
-    crate::daemon::shutdown_and_wait(&addr, Duration::from_secs(3)).map_err(|err| err.to_string())
+fn shutdown_daemon() -> Result<(), String> {
+    crate::daemon::shutdown_and_wait(Duration::from_secs(3)).map_err(|err| format!("{err:#}"))
 }
 
 fn apply_auth_session(
@@ -1523,7 +1522,7 @@ fn apply_auth_session(
         );
     }
 
-    reload_daemon_auth(cfg)?;
+    reload_daemon_auth()?;
     Ok(state)
 }
 
@@ -1547,13 +1546,12 @@ fn clear_auth_session(
     for client in clients.iter().skip(1) {
         let _ = client.logout();
     }
-    reload_daemon_auth(cfg)?;
+    reload_daemon_auth()?;
     Ok(state)
 }
 
-fn reload_daemon_auth(cfg: &Arc<Mutex<AppConfig>>) -> Result<(), String> {
-    let addr = cfg.lock().unwrap().daemon_addr.clone();
-    send_request(&addr, &RpcRequest::ReloadAuth)
+fn reload_daemon_auth() -> Result<(), String> {
+    send_request(&RpcRequest::ReloadAuth)
         .map(|_| ())
         .map_err(|err| format!("YouTube login was saved, but playback could not reload it: {err}"))
 }
