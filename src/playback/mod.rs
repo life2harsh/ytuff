@@ -1,21 +1,23 @@
+mod state;
+
 use crate::core::track::Track;
 use crate::core::Core;
 use crate::media_controls::MediaSession;
 use crate::proxy::apply_command_proxy;
 use crate::sources::soundcloud::SoundCloudClient;
-use rand::seq::SliceRandom;
 use rodio::buffer::SamplesBuffer;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use rustfft::{algorithm::Radix4, Fft, FftDirection};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+pub use state::{CollectionKind, RepeatMode};
+use state::{Effect, Event, PlayerState, TrackStartMode, AUTOPLAY_REFILL_THRESHOLD, NO_OUTPUT_MSG};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Cursor, ErrorKind, Read, Seek};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
@@ -32,17 +34,16 @@ use symphonia::default::{get_codecs, get_probe};
 
 const AUTOPLAY_FETCH_LIMIT: usize = 24;
 const AUTOPLAY_TARGET_QUEUE_LEN: usize = 12;
-const AUTOPLAY_REFILL_THRESHOLD: usize = 4;
 
 const FFMPEG_CHANNELS: u16 = 2;
 const FFMPEG_SAMPLE_RATE: u32 = 48_000;
 
 const FFMPEG_START_TIMEOUT: Duration = Duration::from_secs(10);
 const FFMPEG_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
-const FFMPEG_RECV_TIMEOUT: Duration = Duration::from_millis(100);
 const FFMPEG_BUFFER_CHUNKS: usize = 32;
-const PLAYBACK_FINISH_DEBOUNCE: Duration = Duration::from_millis(500);
-const OUTPUT_DEVICE_MISSING_GRACE: Duration = Duration::from_secs(2);
+const STREAM_HEARTBEAT_STALE_MS: u64 = 120;
+const STREAM_HEARTBEAT_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+const TRY_SEEK_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[allow(dead_code)]
 pub enum PlaybackCommand {
@@ -80,143 +81,7 @@ pub enum PlaybackCommand {
     SetAutoplay(bool),
     ListDevices,
     SwitchDevice(String),
-    Prepared(Result<(Sink, u64), String>, String, u64, bool, bool),
-}
-
-impl Clone for PlaybackCommand {
-    fn clone(&self) -> Self {
-        match self {
-            Self::PlayIndex(i) => Self::PlayIndex(*i),
-            Self::PlayNow(s) => Self::PlayNow(s.clone()),
-            Self::PlayTrack(s) => Self::PlayTrack(s.clone()),
-            Self::PlayCollection {
-                ids,
-                start_index,
-                kind,
-            } => Self::PlayCollection {
-                ids: ids.clone(),
-                start_index: *start_index,
-                kind: *kind,
-            },
-            Self::PrefetchTrack(s) => Self::PrefetchTrack(s.clone()),
-            Self::PlayFile(s) => Self::PlayFile(s.clone()),
-            Self::Pause => Self::Pause,
-            Self::Resume => Self::Resume,
-            Self::Stop => Self::Stop,
-            Self::Enqueue(s) => Self::Enqueue(s.clone()),
-            Self::EnqueueMany(v) => Self::EnqueueMany(v.clone()),
-            Self::ClearQueue => Self::ClearQueue,
-            Self::TogglePause => Self::TogglePause,
-            Self::Next => Self::Next,
-            Self::Prev => Self::Prev,
-            Self::Quit => Self::Quit,
-            Self::VolumeUp => Self::VolumeUp,
-            Self::VolumeDown => Self::VolumeDown,
-            Self::ToggleMute => Self::ToggleMute,
-            Self::SetVolume(v) => Self::SetVolume(*v),
-            Self::SkipForward(v) => Self::SkipForward(*v),
-            Self::SkipBackward(v) => Self::SkipBackward(*v),
-            Self::SeekTo(v) => Self::SeekTo(*v),
-            Self::ToggleVisualizer => Self::ToggleVisualizer,
-            Self::ToggleAutoplay => Self::ToggleAutoplay,
-            Self::ToggleRepeat => Self::ToggleRepeat,
-            Self::ToggleShuffle => Self::ToggleShuffle,
-            Self::SetAutoplay(v) => Self::SetAutoplay(*v),
-            Self::ListDevices => Self::ListDevices,
-            Self::SwitchDevice(s) => Self::SwitchDevice(s.clone()),
-            Self::Prepared(_, _, _, _, _) => {
-                panic!("PlaybackCommand::Prepared cannot be cloned")
-            }
-        }
-    }
-}
-impl std::fmt::Debug for PlaybackCommand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::PlayIndex(i) => f.debug_tuple("PlayIndex").field(i).finish(),
-            Self::PlayNow(s) => f.debug_tuple("PlayNow").field(s).finish(),
-            Self::PlayTrack(s) => f.debug_tuple("PlayTrack").field(s).finish(),
-            Self::PlayCollection {
-                ids,
-                start_index,
-                kind,
-            } => f
-                .debug_struct("PlayCollection")
-                .field("ids_len", &ids.len())
-                .field("start_index", start_index)
-                .field("kind", kind)
-                .finish(),
-            Self::PrefetchTrack(s) => f.debug_tuple("PrefetchTrack").field(s).finish(),
-            Self::PlayFile(s) => f.debug_tuple("PlayFile").field(s).finish(),
-            Self::Pause => write!(f, "Pause"),
-            Self::Resume => write!(f, "Resume"),
-            Self::Stop => write!(f, "Stop"),
-            Self::Enqueue(s) => f.debug_tuple("Enqueue").field(s).finish(),
-            Self::EnqueueMany(v) => f.debug_tuple("EnqueueMany").field(&v.len()).finish(),
-            Self::ClearQueue => write!(f, "ClearQueue"),
-            Self::TogglePause => write!(f, "TogglePause"),
-            Self::Next => write!(f, "Next"),
-            Self::Prev => write!(f, "Prev"),
-            Self::Quit => write!(f, "Quit"),
-            Self::VolumeUp => write!(f, "VolumeUp"),
-            Self::VolumeDown => write!(f, "VolumeDown"),
-            Self::ToggleMute => write!(f, "ToggleMute"),
-            Self::SetVolume(v) => f.debug_tuple("SetVolume").field(v).finish(),
-            Self::SkipForward(v) => f.debug_tuple("SkipForward").field(v).finish(),
-            Self::SkipBackward(v) => f.debug_tuple("SkipBackward").field(v).finish(),
-            Self::SeekTo(v) => f.debug_tuple("SeekTo").field(v).finish(),
-            Self::ToggleVisualizer => write!(f, "ToggleVisualizer"),
-            Self::ToggleAutoplay => write!(f, "ToggleAutoplay"),
-            Self::ToggleRepeat => write!(f, "ToggleRepeat"),
-            Self::ToggleShuffle => write!(f, "ToggleShuffle"),
-            Self::SetAutoplay(v) => f.debug_tuple("SetAutoplay").field(v).finish(),
-            Self::ListDevices => write!(f, "ListDevices"),
-            Self::SwitchDevice(s) => f.debug_tuple("SwitchDevice").field(s).finish(),
-            Self::Prepared(res, id, offset, paused, preserve_existing_on_error) => f
-                .debug_tuple("Prepared")
-                .field(
-                    &res.as_ref()
-                        .map(|(_, d)| format!("Ok(Sink, {d})"))
-                        .map_err(|e| e.clone()),
-                )
-                .field(id)
-                .field(offset)
-                .field(paused)
-                .field(preserve_existing_on_error)
-                .finish(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CollectionKind {
-    Playlist,
-    Album,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RepeatMode {
-    Off,
-    All,
-    One,
-}
-
-impl RepeatMode {
-    fn cycle(self) -> Self {
-        match self {
-            Self::Off => Self::All,
-            Self::All => Self::One,
-            Self::One => Self::Off,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "repeat off",
-            Self::All => "repeat all",
-            Self::One => "repeat one",
-        }
-    }
+    Prepared(Result<(Sink, u64), String>, String, u64, bool, bool, u64),
 }
 
 pub struct PlaybackHandle {
@@ -231,134 +96,12 @@ pub struct PlaybackHandle {
     pub msg_rx: Receiver<String>,
 }
 
-#[derive(Debug, Clone)]
-struct ActiveCollection {
-    all_ids: Vec<String>,
-    kind: CollectionKind,
-    cycle_scope: Vec<String>,
-    cycle_order: Vec<String>,
-}
+struct PullGuard<'a>(&'a AtomicUsize);
 
-impl ActiveCollection {
-    fn new(
-        ids: Vec<String>,
-        start_index: usize,
-        kind: CollectionKind,
-        shuffle: bool,
-    ) -> Option<Self> {
-        if ids.is_empty() || start_index >= ids.len() {
-            return None;
-        }
-
-        let cycle_scope = ids[start_index..].to_vec();
-        let cycle_order = collection_order_from_scope(&cycle_scope, kind, shuffle);
-        Some(Self {
-            all_ids: ids,
-            kind,
-            cycle_scope,
-            cycle_order,
-        })
+impl Drop for PullGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
-
-    fn contains(&self, id: &str) -> bool {
-        self.cycle_order.iter().any(|candidate| candidate == id)
-    }
-
-    fn is_playlist(&self) -> bool {
-        self.kind == CollectionKind::Playlist
-    }
-
-    fn current_id(&self) -> Option<&str> {
-        self.cycle_order.first().map(String::as_str)
-    }
-
-    fn set_current(&mut self, current_id: &str) -> bool {
-        let order_pos = match self
-            .cycle_order
-            .iter()
-            .position(|candidate| candidate == current_id)
-        {
-            Some(pos) => pos,
-            None => return false,
-        };
-        if order_pos > 0 {
-            self.cycle_order = self.cycle_order[order_pos..].to_vec();
-        }
-
-        if self.cycle_scope.first().map(String::as_str) == Some(current_id) {
-            return true;
-        }
-
-        let mut next_scope = vec![current_id.to_string()];
-        next_scope.extend(
-            self.cycle_scope
-                .iter()
-                .skip(1)
-                .filter(|candidate| candidate.as_str() != current_id)
-                .cloned(),
-        );
-        self.cycle_scope = next_scope;
-        true
-    }
-
-    fn rebuild_order(&mut self, shuffle: bool) {
-        self.cycle_order = collection_order_from_scope(&self.cycle_scope, self.kind, shuffle);
-    }
-
-    fn restart_cycle(&mut self, shuffle: bool) {
-        self.cycle_scope = self.all_ids.clone();
-        self.rebuild_order(shuffle);
-    }
-}
-
-fn collection_order_from_scope(
-    scope: &[String],
-    _kind: CollectionKind,
-    shuffle: bool,
-) -> Vec<String> {
-    let Some((current, rest)) = scope.split_first() else {
-        return Vec::new();
-    };
-
-    let mut order = vec![current.clone()];
-    let mut remaining = rest.to_vec();
-    if shuffle && remaining.len() > 1 {
-        remaining.shuffle(&mut rand::thread_rng());
-    }
-    order.extend(remaining);
-    order
-}
-
-fn sync_collection_queue(core: &Core, collection: &ActiveCollection, extras: &[String]) {
-    core.clear_queue();
-    for id in collection.cycle_order.iter().skip(1) {
-        core.enqueue(id.clone());
-    }
-    for id in extras {
-        core.enqueue(id.clone());
-    }
-}
-
-fn shuffle_queue(core: &Core) -> bool {
-    let mut ids = core.q_ids();
-    if ids.len() < 2 {
-        return false;
-    }
-    ids.shuffle(&mut rand::thread_rng());
-    core.set_queue(ids);
-    true
-}
-
-fn non_collection_queue_ids(core: &Core, collection: &ActiveCollection) -> Vec<String> {
-    let collection_ids = collection
-        .all_ids
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    core.q_ids()
-        .into_iter()
-        .filter(|id| !collection_ids.contains(id.as_str()))
-        .collect()
 }
 
 struct VisualizerSource<S> {
@@ -366,6 +109,7 @@ struct VisualizerSource<S> {
     fft_processor: Arc<Mutex<FftProcessor>>,
     visualizer_tx: Sender<Vec<f32>>,
     visualizer_enabled: Arc<Mutex<bool>>,
+    source_pulls: Option<Arc<AtomicUsize>>,
 }
 
 impl<S> VisualizerSource<S> {
@@ -374,12 +118,14 @@ impl<S> VisualizerSource<S> {
         fft_processor: Arc<Mutex<FftProcessor>>,
         visualizer_tx: Sender<Vec<f32>>,
         visualizer_enabled: Arc<Mutex<bool>>,
+        source_pulls: Option<Arc<AtomicUsize>>,
     ) -> Self {
         Self {
             inner,
             fft_processor,
             visualizer_tx,
             visualizer_enabled,
+            source_pulls,
         }
     }
 }
@@ -391,7 +137,13 @@ where
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let sample = self.inner.next()?;
+        let sample = {
+            let _pull = self.source_pulls.as_deref().map(|pulls| {
+                pulls.fetch_add(1, Ordering::Acquire);
+                PullGuard(pulls)
+            });
+            self.inner.next()?
+        };
 
         if *self.visualizer_enabled.lock().unwrap() {
             if let Ok(mut processor) = self.fft_processor.lock() {
@@ -479,24 +231,17 @@ impl FftProcessor {
         let samples_per_band = self.buffer_size / num_bands;
 
         for (i, band) in bands.iter_mut().enumerate() {
-            if i == 0 {
-                let start = i * samples_per_band;
-                let end = (i + 1) * samples_per_band;
-                let magnitude: f32 = input[start..end].iter().map(|c| c.norm()).sum::<f32>()
-                    / samples_per_band as f32;
-                *band = if magnitude > 0.2 {
-                    (magnitude * 1.5).min(0.85)
-                } else {
-                    0.0
-                };
-                continue;
-            }
             let start = i * samples_per_band;
             let end = (i + 1) * samples_per_band;
             let magnitude: f32 =
                 input[start..end].iter().map(|c| c.norm()).sum::<f32>() / samples_per_band as f32;
-            let threshold = if i >= 15 && i <= 18 { 0.25 } else { 0.08 };
-            let scale = if i >= 15 && i <= 18 { 1.2 } else { 2.0 };
+            let (threshold, scale) = if i == 0 {
+                (0.2, 1.5)
+            } else if (15..=18).contains(&i) {
+                (0.25, 1.2)
+            } else {
+                (0.08, 2.0)
+            };
             *band = if magnitude > threshold {
                 (magnitude * scale).min(0.85)
             } else {
@@ -506,24 +251,6 @@ impl FftProcessor {
 
         Some(bands)
     }
-}
-
-fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(msg) = payload.downcast_ref::<&str>() {
-        (*msg).to_string()
-    } else if let Some(msg) = payload.downcast_ref::<String>() {
-        msg.clone()
-    } else {
-        "unknown decoder panic".to_string()
-    }
-}
-
-fn track_label(label: &str) -> String {
-    Path::new(label)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(label)
-        .to_string()
 }
 
 fn catch_decoder_init<T, F>(f: F) -> Result<T, Box<dyn std::any::Any + Send>>
@@ -549,27 +276,38 @@ fn decoder_from_reader<R>(reader: R, label: &str) -> anyhow::Result<Decoder<BufR
 where
     R: Read + Seek + Send + Sync + 'static,
 {
-    let shown = track_label(label);
+    let shown = Path::new(label)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(label);
     let decoder =
         catch_decoder_init(|| Decoder::new(BufReader::new(reader))).map_err(|payload| {
-            anyhow::anyhow!(
-                "Decoder crashed while opening {}: {}",
-                shown,
-                panic_message(payload)
-            )
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown decoder panic");
+            anyhow::anyhow!("Decoder crashed while opening {shown}: {reason}")
         })?;
 
-    decoder.map_err(|err| anyhow::anyhow!("Could not decode {}: {}", shown, err))
+    decoder.map_err(|err| anyhow::anyhow!("Could not decode {shown}: {err}"))
+}
+
+#[derive(Clone)]
+struct SinkEnv {
+    fft_processor: Arc<Mutex<FftProcessor>>,
+    visualizer_tx: Sender<Vec<f32>>,
+    visualizer_enabled: Arc<Mutex<bool>>,
+    volume: f32,
+    source_pulls: Option<Arc<AtomicUsize>>,
 }
 
 fn sink_from_reader<R>(
     handle: &OutputStreamHandle,
     reader: R,
     label: &str,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
+    start_at_secs: u64,
+    env: &SinkEnv,
 ) -> anyhow::Result<(Sink, u64)>
 where
     R: Read + Seek + Send + Sync + 'static,
@@ -580,86 +318,132 @@ where
         handle,
         source.convert_samples(),
         duration,
-        fft_processor,
-        visualizer_tx,
-        visualizer_enabled,
-        volume,
+        start_at_secs,
+        env,
     )
 }
 
 fn sink_from_source<S>(
     handle: &OutputStreamHandle,
-    source: S,
+    mut source: S,
     duration: u64,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
+    start_at_secs: u64,
+    env: &SinkEnv,
 ) -> anyhow::Result<(Sink, u64)>
 where
     S: Source<Item = f32> + Send + 'static,
 {
-    let tapped = VisualizerSource::new(source, fft_processor, visualizer_tx, visualizer_enabled);
+    // Seek the underlying source before appending so opening at an offset never blocks in
+    // Sink::try_seek waiting on a potentially dead/unplugged audio device callback.
+    if start_at_secs > 0 {
+        source
+            .try_seek(Duration::from_secs(start_at_secs))
+            .map_err(|err| anyhow::anyhow!("Seek failed after opening audio source: {err:?}"))?;
+    }
+    let tapped = VisualizerSource::new(
+        source,
+        env.fft_processor.clone(),
+        env.visualizer_tx.clone(),
+        env.visualizer_enabled.clone(),
+        env.source_pulls.clone(),
+    );
 
     let sink = Sink::try_new(handle)?;
     sink.append(tapped);
-    sink.set_volume(volume);
+    sink.set_volume(env.volume);
     Ok((sink, duration))
 }
 
 fn sink_from_local_file(
     handle: &OutputStreamHandle,
     path: &str,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
+    start_at_secs: u64,
+    env: &SinkEnv,
 ) -> anyhow::Result<(Sink, u64)> {
-    let file = File::open(path)?;
-    let sym = symhonia_decode_from_file(&file, path)?;
-    if let Some((channels, sample_rate, samples, duration)) = sym {
-        let source = SamplesBuffer::new(channels, sample_rate, samples);
+    let mut file = File::open(path)?;
+    if let Some((channels, sample_rate, samples, duration)) =
+        symhonia_decode_from_file(&file, path)?
+    {
         return sink_from_source(
             handle,
-            source,
+            SamplesBuffer::new(channels, sample_rate, samples),
             duration,
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
+            start_at_secs,
+            env,
         );
     }
+    file.rewind()?;
 
-    let rodio_result = sink_from_reader(
-        handle,
-        file,
-        path,
-        fft_processor.clone(),
-        visualizer_tx.clone(),
-        visualizer_enabled.clone(),
-        volume,
-    );
-
-    match rodio_result {
-        Ok(ok) => Ok(ok),
-        Err(rodio_err) => sink_from_ffmpeg_stream(
-            handle,
-            path,
-            Vec::new(),
-            0,
-            0,
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
+    sink_from_reader(handle, file, path, start_at_secs, env).or_else(|rodio_err| {
+        sink_from_ffmpeg_stream(handle, path, Vec::new(), 0, start_at_secs, env).map_err(
+            |ffmpeg_err| {
+                anyhow::anyhow!(
+                    "Could not decode local file with rodio ({rodio_err}) or ffmpeg ({ffmpeg_err})"
+                )
+            },
         )
-        .map_err(|ffmpeg_err| {
-            anyhow::anyhow!(
-                "Could not decode local file with rodio ({}) or ffmpeg ({})",
-                rodio_err,
-                ffmpeg_err
-            )
-        }),
+    })
+}
+
+fn decode_symphonia_mss(
+    hint: &Hint,
+    mss: MediaSourceStream,
+) -> anyhow::Result<(u16, u32, Vec<f32>)> {
+    let format_opts = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    let mut format = get_probe()
+        .format(hint, mss, &format_opts, &MetadataOptions::default())?
+        .format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| anyhow::anyhow!("The YouTube stream did not include an audio track"))?;
+    let track_id = track.id;
+    let mut decoder = get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let mut channels = None;
+    let mut sample_rate = None;
+    let mut samples = Vec::new();
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err.into()),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(audio_buf) => {
+                let spec = *audio_buf.spec();
+                channels.get_or_insert(spec.channels.count() as u16);
+                sample_rate.get_or_insert(spec.rate);
+                let mut buf = SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec);
+                buf.copy_interleaved_ref(audio_buf);
+                samples.extend_from_slice(buf.samples());
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::ResetRequired) => {
+                return Err(anyhow::anyhow!("The YouTube decoder requested a reset"));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let channels = channels
+        .ok_or_else(|| anyhow::anyhow!("The YouTube stream did not report any channels"))?;
+    let sample_rate = sample_rate
+        .ok_or_else(|| anyhow::anyhow!("The YouTube stream did not report a sample rate"))?;
+    Ok((channels, sample_rate, samples))
+}
+
+fn pcm_duration_secs(channels: u16, sample_rate: u32, len: usize) -> u64 {
+    if channels == 0 || sample_rate == 0 {
+        0
+    } else {
+        len as u64 / channels as u64 / sample_rate as u64
     }
 }
 
@@ -667,8 +451,7 @@ fn symhonia_decode_from_file(
     file: &File,
     path: &str,
 ) -> anyhow::Result<Option<(u16, u32, Vec<f32>, u64)>> {
-    let path = std::path::Path::new(path);
-    let ext = path
+    let ext = Path::new(path)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
@@ -679,235 +462,35 @@ fn symhonia_decode_from_file(
 
     let mut hint = Hint::new();
     hint.with_extension(&ext);
-
     let mss = MediaSourceStream::new(Box::new(file.try_clone()?), Default::default());
-    let format_opts = FormatOptions {
-        enable_gapless: true,
-        ..Default::default()
+    let Ok((channels, sample_rate, samples)) = decode_symphonia_mss(&hint, mss) else {
+        return Ok(None);
     };
-    let metadata_opts: MetadataOptions = Default::default();
-
-    let probed = match get_probe().format(&hint, mss, &format_opts, &metadata_opts) {
-        Ok(p) => p,
-        Err(_) => return Ok(None),
-    };
-
-    let mut format = probed.format;
-    let track = match format.default_track() {
-        Some(t) => t,
-        None => return Ok(None),
-    };
-
-    let track_id = track.id;
-    let mut decoder = match get_codecs().make(&track.codec_params, &DecoderOptions::default()) {
-        Ok(d) => d,
-        Err(_) => return Ok(None),
-    };
-
-    let mut channels = None;
-    let mut sample_rate = None;
-    let mut samples = Vec::new();
-
-    loop {
-        let packet = match format.next_packet() {
-            Ok(p) => p,
-            Err(SymphoniaError::IoError(err))
-                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(_) => return Ok(None),
-        };
-
-        if packet.track_id() != track_id {
-            continue;
-        }
-
-        let decoded = match decoder.decode(&packet) {
-            Ok(audio_buf) => audio_buf,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(_) => return Ok(None),
-        };
-
-        let spec = *decoded.spec();
-        channels.get_or_insert(spec.channels.count() as u16);
-        sample_rate.get_or_insert(spec.rate);
-
-        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        buf.copy_interleaved_ref(decoded);
-        samples.extend_from_slice(buf.samples());
-    }
-
-    let channels = match channels {
-        Some(c) => c,
-        None => return Ok(None),
-    };
-    let sample_rate = match sample_rate {
-        Some(sr) => sr,
-        None => return Ok(None),
-    };
-
-    let duration = if channels == 0 || sample_rate == 0 {
-        0
-    } else {
-        samples.len() as u64 / channels as u64 / sample_rate as u64
-    };
-
+    let duration = pcm_duration_secs(channels, sample_rate, samples.len());
     Ok(Some((channels, sample_rate, samples, duration)))
 }
 
-#[allow(dead_code)]
-fn sink_from_remote_track(
+fn sink_from_remote_bytes(
     handle: &OutputStreamHandle,
-    track: &Track,
-    sc_client: &Arc<SoundCloudClient>,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
-) -> anyhow::Result<(Sink, u64)> {
-    sink_from_remote_track_at(
-        handle,
-        track,
-        sc_client,
-        fft_processor,
-        visualizer_tx,
-        visualizer_enabled,
-        volume,
-        0,
-    )
-}
-
-fn sink_from_remote_track_at(
-    handle: &OutputStreamHandle,
-    track: &Track,
-    sc_client: &Arc<SoundCloudClient>,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
+    bytes: Vec<u8>,
+    label: &str,
+    fallback_duration: u64,
     start_at_secs: u64,
+    env: &SinkEnv,
 ) -> anyhow::Result<(Sink, u64)> {
-    let mut fallback_duration = track.dur.unwrap_or(0);
-    let cached = sc_client.take_cached_audio(&track.id);
-
-    if let Some(bytes) = cached {
-        let (sink, duration) = if bytes.get(4..8) == Some(b"ftyp") {
-            sink_from_m4a_bytes(
-                handle,
-                bytes,
-                fft_processor,
-                visualizer_tx,
-                visualizer_enabled,
-                volume,
-            )?
-        } else {
-            sink_from_reader(
-                handle,
-                Cursor::new(bytes),
-                "cached streamed audio",
-                fft_processor,
-                visualizer_tx,
-                visualizer_enabled,
-                volume,
-            )?
-        };
-
-        if start_at_secs > 0 {
-            sink.try_seek(Duration::from_secs(start_at_secs))
-                .map_err(|err| {
-                    anyhow::anyhow!("Seek failed after opening cached remote audio: {:?}", err)
-                })?;
-        }
-
-        return Ok((
-            sink,
-            if duration == 0 {
-                fallback_duration
-            } else {
-                duration
-            },
-        ));
-    }
-
-    let stream_attempt = {
-        let stream = sc_client.stream(track)?;
-        fallback_duration = stream.duration_secs.unwrap_or(fallback_duration);
-        (stream.url, stream.headers)
-    };
-
-    match sink_from_ffmpeg_stream(
-        handle,
-        &stream_attempt.0,
-        stream_attempt.1,
-        fallback_duration,
-        start_at_secs,
-        fft_processor.clone(),
-        visualizer_tx.clone(),
-        visualizer_enabled.clone(),
-        volume,
-    ) {
-        Ok((sink, duration)) => {
-            return Ok((
-                sink,
-                if duration == 0 {
-                    fallback_duration
-                } else {
-                    duration
-                },
-            ));
-        }
-        Err(err) => {
-            eprintln!(
-                "FFmpeg streaming failed; falling back to full download playback: {}",
-                err
-            );
-        }
-    }
-
-    let bytes = {
-        let stream = sc_client.stream(track)?;
-
-        match sc_client.download_stream(&stream) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                let retry = sc_client.retry_failed_download(track, &stream)?;
-                sc_client.download_stream(&retry)?
-            }
-        }
-    };
-
     let (sink, duration) = if bytes.get(4..8) == Some(b"ftyp") {
-        sink_from_m4a_bytes(
+        let (channels, sample_rate, samples) = decode_m4a_bytes(bytes)?;
+        let duration = pcm_duration_secs(channels, sample_rate, samples.len());
+        sink_from_source(
             handle,
-            bytes,
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
+            SamplesBuffer::new(channels, sample_rate, samples),
+            duration,
+            start_at_secs,
+            env,
         )?
     } else {
-        sink_from_reader(
-            handle,
-            Cursor::new(bytes),
-            &format!("downloaded stream {}", track.title),
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
-        )?
+        sink_from_reader(handle, Cursor::new(bytes), label, start_at_secs, env)?
     };
-
-    if start_at_secs > 0 {
-        sink.try_seek(Duration::from_secs(start_at_secs))
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "Seek failed after opening downloaded remote audio: {:?}",
-                    err
-                )
-            })?;
-    }
-
     Ok((
         sink,
         if duration == 0 {
@@ -918,132 +501,96 @@ fn sink_from_remote_track_at(
     ))
 }
 
-fn prefetch_next_remote_track(core: &Core, sc_client: &Arc<SoundCloudClient>) {
-    let Some(next_id) = core.q_ids().into_iter().next() else {
-        return;
-    };
-    let Some(track) = core.track(&next_id) else {
-        return;
-    };
-    if !track.is_sc() {
-        return;
+fn sink_from_remote_track_at(
+    handle: &OutputStreamHandle,
+    track: &Track,
+    sc_client: &Arc<SoundCloudClient>,
+    env: &SinkEnv,
+    start_at_secs: u64,
+) -> anyhow::Result<(Sink, u64)> {
+    let mut fallback_duration = track.dur.unwrap_or(0);
+    let cached = sc_client.take_cached_audio(&track.id);
+    if let Some(bytes) = cached {
+        return sink_from_remote_bytes(
+            handle,
+            bytes,
+            "cached streamed audio",
+            fallback_duration,
+            start_at_secs,
+            env,
+        );
     }
 
-    let sc_client = Arc::clone(sc_client);
-    thread::spawn(move || prefetch_remote_track_bytes(&sc_client, track));
+    let stream = sc_client.stream(track)?;
+    fallback_duration = stream.duration_secs.unwrap_or(fallback_duration);
+
+    match sink_from_ffmpeg_stream(
+        handle,
+        &stream.url,
+        stream.headers.clone(),
+        fallback_duration,
+        start_at_secs,
+        env,
+    ) {
+        Ok(res) => return Ok(res),
+        Err(err) => eprintln!(
+            "FFmpeg streaming failed; falling back to full download playback: {}",
+            err
+        ),
+    }
+
+    let bytes = {
+        let stream = sc_client.stream(track)?;
+        match sc_client.download_stream(&stream) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let retry = sc_client.retry_failed_download(track, &stream)?;
+                sc_client.download_stream(&retry)?
+            }
+        }
+    };
+
+    sink_from_remote_bytes(
+        handle,
+        bytes,
+        &format!("downloaded stream {}", track.title),
+        fallback_duration,
+        start_at_secs,
+        env,
+    )
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn first_remote_sample(client: &SoundCloudClient, track: &Track) -> anyhow::Result<f32> {
-    let stream = client.stream(track)?;
-    FfmpegPcmSource::new(
-        &stream.url,
-        &stream.headers,
-        stream.duration_secs.unwrap_or_default(),
-        0,
-    )?
-    .next()
-    .ok_or_else(|| anyhow::anyhow!("Missing first sample"))
+fn prefetch_next_remote_track(core: &Core, sc_client: &Arc<SoundCloudClient>) {
+    let Some(track) = core
+        .q_ids()
+        .into_iter()
+        .next()
+        .and_then(|id| core.track(&id))
+        .filter(|track| track.is_sc())
+    else {
+        return;
+    };
+    let sc_client = Arc::clone(sc_client);
+    thread::spawn(move || prefetch_remote_track_bytes(&sc_client, track));
 }
 
 pub(crate) fn prefetch_remote_track_bytes(sc_client: &Arc<SoundCloudClient>, track: Track) {
     let _ = sc_client.stream(&track);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn seek_current_sink(
-    sink: &mut Option<Sink>,
-    stream_handle: Option<&OutputStreamHandle>,
-    current_track_id: &Option<String>,
-    core: &Core,
-    sc_client: &Arc<SoundCloudClient>,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
-    target_secs: u64,
-    current_duration: &mut u64,
-    elapsed_before_pause: &mut u64,
-    playback_start: &mut Option<Instant>,
-    is_paused: bool,
-) -> anyhow::Result<()> {
-    let target_secs = if *current_duration > 0 {
-        target_secs.min(*current_duration)
-    } else {
-        target_secs
-    };
-
-    let current_track = current_track_id.as_ref().and_then(|id| core.track(id));
-
-    if let Some(track) = current_track.as_ref().filter(|track| track.is_sc()) {
-        let handle = stream_handle
-            .ok_or_else(|| anyhow::anyhow!("No audio output is available for seeking"))?;
-
-        *sink = None;
-
-        let (new_sink, duration) = prepare_track_sink_at(
-            handle,
-            track,
-            sc_client,
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
-            target_secs,
-        )?;
-
-        if is_paused {
-            new_sink.pause();
-            *playback_start = None;
-        } else {
-            new_sink.play();
-            *playback_start = Some(Instant::now());
-        }
-
-        *current_duration = duration;
-        *elapsed_before_pause = target_secs;
-        *sink = Some(new_sink);
-
-        return Ok(());
-    }
-
-    let Some(active_sink) = sink.as_ref() else {
-        return Ok(());
-    };
-
-    active_sink
-        .try_seek(Duration::from_secs(target_secs))
-        .map_err(|err| anyhow::anyhow!("Seek failed: {:?}", err))?;
-
-    *elapsed_before_pause = target_secs;
-    *playback_start = if is_paused {
-        None
-    } else {
-        Some(Instant::now())
-    };
-
-    Ok(())
-}
-
-fn restart_sink_in_place(
-    sink: &Option<Sink>,
-    elapsed_before_pause: &mut u64,
-    playback_start: &mut Option<Instant>,
-    is_paused: &mut bool,
-) -> bool {
-    let Some(sink) = sink.as_ref() else {
-        return false;
-    };
-
-    if sink.try_seek(Duration::ZERO).is_err() {
-        return false;
-    }
-
-    *elapsed_before_pause = 0;
-    *playback_start = Some(Instant::now());
-    *is_paused = false;
-    sink.play();
-    true
+fn try_seek_with_timeout(
+    sink: &Arc<Sink>,
+    pos: Duration,
+    timeout: Duration,
+) -> Option<Result<(), rodio::source::SeekError>> {
+    // Sink::try_seek blocks on feedback.recv() until the audio device callback pulls from the
+    // mixer; bound the wait so a stalled/unplugged stream cannot deadlock AudioDriver.
+    let sink_bg = Arc::clone(sink);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(sink_bg.try_seek(pos));
+    });
+    rx.recv_timeout(timeout).ok()
 }
 
 struct VecMediaSource {
@@ -1090,6 +637,7 @@ struct FfmpegPcmSource {
     prebuffer: VecDeque<f32>,
     reader_done: Arc<AtomicBool>,
     idle_since: Option<Instant>,
+    empty_polls: u16,
     duration: Option<Duration>,
 }
 
@@ -1213,6 +761,7 @@ impl FfmpegPcmSource {
             prebuffer: first_chunk.into(),
             reader_done,
             idle_since: None,
+            empty_polls: 0,
             duration: (duration_secs > 0).then(|| Duration::from_secs(duration_secs)),
         };
 
@@ -1243,25 +792,31 @@ impl Iterator for FfmpegPcmSource {
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(sample) = self.pop_buffered_sample() {
             self.idle_since = None;
+            self.empty_polls = 0;
             return Some(sample);
         }
 
-        match self.sample_rx.recv_timeout(FFMPEG_RECV_TIMEOUT) {
+        // Never block the real-time cpal audio callback waiting on network data; yield silence
+        // immediately so device heartbeats keep running while idle_since bounds true stalls.
+        match self.sample_rx.try_recv() {
             Ok(chunk) => {
                 self.current_chunk = chunk.into();
                 self.idle_since = None;
+                self.empty_polls = 0;
                 self.current_chunk.pop_front()
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => None,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(mpsc::TryRecvError::Disconnected) => None,
+            Err(mpsc::TryRecvError::Empty) => {
                 if self.reader_done.load(Ordering::Relaxed) {
                     return None;
                 }
-
-                match self.child.try_wait() {
-                    Ok(Some(_)) => return None,
-                    Err(_) => return None,
-                    Ok(None) => {}
+                if self.empty_polls == 0 {
+                    if !matches!(self.child.try_wait(), Ok(None)) {
+                        return None;
+                    }
+                    self.empty_polls = 4095;
+                } else {
+                    self.empty_polls -= 1;
                 }
 
                 let idle_since = self.idle_since.get_or_insert_with(Instant::now);
@@ -1329,66 +884,7 @@ pub(crate) fn decode_m4a_bytes(bytes: Vec<u8>) -> anyhow::Result<(u16, u32, Vec<
     let mss = MediaSourceStream::new(Box::new(VecMediaSource::new(bytes)), Default::default());
     let mut hint = Hint::new();
     hint.with_extension("m4a");
-
-    let format_opts = FormatOptions {
-        enable_gapless: true,
-        ..Default::default()
-    };
-    let metadata_opts: MetadataOptions = Default::default();
-    let probed = get_probe().format(&hint, mss, &format_opts, &metadata_opts)?;
-    let mut format = probed.format;
-    let track = format
-        .default_track()
-        .ok_or_else(|| anyhow::anyhow!("The YouTube stream did not include an audio track"))?;
-    let track_id = track.id;
-    let mut decoder = get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
-    let mut channels = None;
-    let mut sample_rate = None;
-    let mut samples = Vec::new();
-
-    loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::IoError(err))
-                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(err) => return Err(err.into()),
-        };
-
-        if packet.track_id() != track_id {
-            continue;
-        }
-
-        match decoder.decode(&packet) {
-            Ok(audio_buf) => {
-                let spec = *audio_buf.spec();
-                channels.get_or_insert(spec.channels.count() as u16);
-                sample_rate.get_or_insert(spec.rate);
-                let mut buf = SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec);
-                buf.copy_interleaved_ref(audio_buf);
-                samples.extend_from_slice(buf.samples());
-            }
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(SymphoniaError::IoError(err))
-                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(SymphoniaError::ResetRequired) => {
-                return Err(anyhow::anyhow!("The YouTube decoder requested a reset"));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-
-    let channels = channels
-        .ok_or_else(|| anyhow::anyhow!("The YouTube stream did not report any channels"))?;
-    let sample_rate = sample_rate
-        .ok_or_else(|| anyhow::anyhow!("The YouTube stream did not report a sample rate"))?;
-
-    Ok((channels, sample_rate, samples))
+    decode_symphonia_mss(&hint, mss)
 }
 
 fn sink_from_ffmpeg_stream(
@@ -1397,112 +893,266 @@ fn sink_from_ffmpeg_stream(
     headers: Vec<(String, String)>,
     duration: u64,
     start_at_secs: u64,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
+    env: &SinkEnv,
 ) -> anyhow::Result<(Sink, u64)> {
     let source = FfmpegPcmSource::new(url, &headers, duration, start_at_secs)?;
-    sink_from_source(
-        handle,
-        source,
-        duration,
-        fft_processor,
-        visualizer_tx,
-        visualizer_enabled,
-        volume,
-    )
+    sink_from_source(handle, source, duration, 0, env)
 }
 
-fn sink_from_m4a_bytes(
-    handle: &OutputStreamHandle,
-    bytes: Vec<u8>,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
-) -> anyhow::Result<(Sink, u64)> {
-    let (channels, sample_rate, samples) = decode_m4a_bytes(bytes)?;
-    let duration = if channels == 0 || sample_rate == 0 {
-        0
-    } else {
-        samples.len() as u64 / channels as u64 / sample_rate as u64
-    };
-    sink_from_source(
-        handle,
-        SamplesBuffer::new(channels, sample_rate, samples),
-        duration,
-        fft_processor,
-        visualizer_tx,
-        visualizer_enabled,
-        volume,
-    )
-}
-
-fn prepare_track_sink(
-    handle: &OutputStreamHandle,
-    track: &Track,
-    sc_client: &Arc<SoundCloudClient>,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
-) -> anyhow::Result<(Sink, u64)> {
-    prepare_track_sink_at(
-        handle,
-        track,
-        sc_client,
-        fft_processor,
-        visualizer_tx,
-        visualizer_enabled,
-        volume,
-        0,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn prepare_track_sink_at(
     handle: &OutputStreamHandle,
     track: &Track,
     sc_client: &Arc<SoundCloudClient>,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
+    env: &SinkEnv,
     start_at_secs: u64,
 ) -> anyhow::Result<(Sink, u64)> {
     if let Some(path) = track.path.as_ref() {
-        let path_str = path.to_string_lossy().to_string();
-        let (sink, duration) = sink_from_local_file(
-            handle,
-            &path_str,
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
-        )?;
-
-        if start_at_secs > 0 {
-            sink.try_seek(Duration::from_secs(start_at_secs))
-                .map_err(|err| {
-                    anyhow::anyhow!("Seek failed after opening local file: {:?}", err)
-                })?;
-        }
-
-        Ok((sink, duration))
+        sink_from_local_file(handle, &path.to_string_lossy(), start_at_secs, env)
     } else if track.is_sc() {
-        sink_from_remote_track_at(
-            handle,
-            track,
-            sc_client,
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
-            start_at_secs,
-        )
+        sink_from_remote_track_at(handle, track, sc_client, env, start_at_secs)
     } else {
         Err(anyhow::anyhow!("Playback is not available for this track"))
+    }
+}
+
+/// Silent mixer source that advances a shared beat counter on every audio callback period,
+/// allowing `StreamMonitor` to verify that the underlying `OutputStream` is still pumping audio.
+struct StreamHeartbeat {
+    opened_at: Instant,
+    last_beat_ms: Arc<AtomicU64>,
+    beats: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    sample_countdown: u16,
+}
+
+impl Iterator for StreamHeartbeat {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.sample_countdown == 0 {
+            self.sample_countdown = 63;
+            self.last_beat_ms.store(
+                self.opened_at.elapsed().as_millis() as u64,
+                Ordering::Relaxed,
+            );
+            self.beats.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.sample_countdown -= 1;
+        }
+        Some(0.0)
+    }
+}
+
+impl Source for StreamHeartbeat {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        1
+    }
+
+    fn sample_rate(&self) -> u32 {
+        FFMPEG_SAMPLE_RATE
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+impl Drop for StreamHeartbeat {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+    }
+}
+
+struct StreamMonitor {
+    opened_at: Instant,
+    last_beat_ms: Arc<AtomicU64>,
+    beats: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    source_pulls: Arc<AtomicUsize>,
+    stalled_at_beats: Option<u64>,
+}
+
+impl StreamMonitor {
+    fn attach(handle: &OutputStreamHandle) -> Self {
+        Self::attach_with(|heartbeat| handle.play_raw(heartbeat).is_ok())
+    }
+
+    fn attach_with(add: impl FnOnce(StreamHeartbeat) -> bool) -> Self {
+        let opened_at = Instant::now();
+        let last_beat_ms = Arc::new(AtomicU64::new(0));
+        let beats = Arc::new(AtomicU64::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
+        let heartbeat = StreamHeartbeat {
+            opened_at,
+            last_beat_ms: Arc::clone(&last_beat_ms),
+            beats: Arc::clone(&beats),
+            alive: Arc::clone(&alive),
+            sample_countdown: 0,
+        };
+        if !add(heartbeat) {
+            alive.store(false, Ordering::Release);
+        }
+        Self {
+            opened_at,
+            last_beat_ms,
+            beats,
+            alive,
+            source_pulls: Arc::new(AtomicUsize::new(0)),
+            stalled_at_beats: None,
+        }
+    }
+
+    fn source_pulls(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.source_pulls)
+    }
+
+    fn is_alive(&mut self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        // A source stalled inside inner.next() prevents DynamicMixer from advancing the sibling
+        // heartbeat even on a healthy device; do not classify source starvation as device loss.
+        if self.source_pulls.load(Ordering::Acquire) > 0 {
+            self.stalled_at_beats = None;
+            return true;
+        }
+        let beats = self.beats.load(Ordering::Acquire);
+        if self.stalled_at_beats == Some(beats) {
+            return false;
+        }
+        self.stalled_at_beats = None;
+        let now_ms = self.opened_at.elapsed().as_millis() as u64;
+        let last_ms = self.last_beat_ms.load(Ordering::Relaxed);
+        if beats > 0 && now_ms.saturating_sub(last_ms) < STREAM_HEARTBEAT_STALE_MS {
+            return true;
+        }
+        let deadline = Instant::now() + STREAM_HEARTBEAT_PROBE_TIMEOUT;
+        while Instant::now() < deadline {
+            if !self.alive.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.source_pulls.load(Ordering::Acquire) > 0 {
+                self.stalled_at_beats = None;
+                return true;
+            }
+            if self.beats.load(Ordering::Acquire) != beats {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.stalled_at_beats = Some(beats);
+        false
+    }
+}
+
+struct OwnedOutputStream {
+    close_tx: Option<Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl OwnedOutputStream {
+    fn open(
+        preferred_device_name: Option<String>,
+        allow_fallback_to_default: bool,
+    ) -> anyhow::Result<(Self, OutputStreamHandle, String, StreamMonitor)> {
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (close_tx, close_rx) = mpsc::channel();
+        // Open and drop OutputStream on a dedicated owner thread: OutputStream is !Send on some
+        // platforms and cpal::Stream::drop() joins the audio thread, so AudioDriver must neither
+        // move OutputStream across threads nor block waiting for slow teardown.
+        let join = thread::spawn(move || {
+            let host = rodio::cpal::default_host();
+            let opened = open_output_stream_on_host(
+                &host,
+                preferred_device_name.as_deref(),
+                allow_fallback_to_default,
+            );
+            match opened {
+                Ok((stream, handle, name, monitor)) => {
+                    if ready_tx.send(Ok((handle, name, monitor))).is_err() {
+                        let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(stream)));
+                        return;
+                    }
+                    let _ = close_rx.recv();
+                    let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(stream)));
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                }
+            }
+        });
+        match ready_rx.recv() {
+            Ok(Ok((handle, name, monitor))) => Ok((
+                Self {
+                    close_tx: Some(close_tx),
+                    handle: Some(join),
+                },
+                handle,
+                name,
+                monitor,
+            )),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(anyhow::anyhow!("Audio output thread exited unexpectedly"))
+            }
+        }
+    }
+
+    fn begin_close(&mut self) {
+        self.close_tx.take();
+    }
+}
+
+impl Drop for OwnedOutputStream {
+    fn drop(&mut self) {
+        self.close_tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct DropWorker<T: Send + 'static> {
+    tx: Option<Sender<T>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> DropWorker<T> {
+    fn new() -> Self {
+        Self {
+            tx: None,
+            handle: None,
+        }
+    }
+
+    fn enqueue(&mut self, item: T) {
+        let tx = self.tx.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<T>();
+            self.handle = Some(thread::spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    let _ = panic::catch_unwind(AssertUnwindSafe(|| drop(item)));
+                }
+            }));
+            tx
+        });
+        let _ = tx.send(item);
+    }
+}
+
+impl<T: Send + 'static> Drop for DropWorker<T> {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1515,216 +1165,60 @@ fn audio_device_name(device: &rodio::cpal::Device) -> Option<String> {
 }
 
 fn list_output_device_names(host: &rodio::cpal::Host) -> Vec<String> {
-    let mut names = Vec::new();
-
-    if let Ok(devices) = host.output_devices() {
-        for device in devices {
-            if let Some(name) = audio_device_name(&device) {
-                names.push(name);
-            }
-        }
-    }
-
-    names
+    host.output_devices()
+        .into_iter()
+        .flatten()
+        .filter_map(|device| audio_device_name(&device))
+        .collect()
 }
 
 fn open_output_stream_for_device(
     device: &rodio::cpal::Device,
-) -> anyhow::Result<(OutputStream, OutputStreamHandle, String)> {
+) -> anyhow::Result<(OutputStream, OutputStreamHandle, String, StreamMonitor)> {
     let name = audio_device_name(device)
         .ok_or_else(|| anyhow::anyhow!("Could not determine the audio device name"))?;
     let (stream, handle) = OutputStream::try_from_device(device)
         .map_err(|err| anyhow::anyhow!("Could not open audio device {}: {}", name, err))?;
-    Ok((stream, handle, name))
+    let monitor = StreamMonitor::attach(&handle);
+    Ok((stream, handle, name, monitor))
 }
 
-fn open_named_output_stream(
+fn open_output_stream_on_host(
     host: &rodio::cpal::Host,
-    device_name: &str,
-) -> anyhow::Result<(OutputStream, OutputStreamHandle, String)> {
-    let devices = host
-        .output_devices()
-        .map_err(|err| anyhow::anyhow!("Could not enumerate audio devices: {}", err))?;
-
-    for device in devices {
-        if audio_device_name(&device).as_deref() == Some(device_name) {
-            return open_output_stream_for_device(&device);
+    preferred_device_name: Option<&str>,
+    allow_fallback_to_default: bool,
+) -> anyhow::Result<(OutputStream, OutputStreamHandle, String, StreamMonitor)> {
+    if let Some(name) = preferred_device_name {
+        let named = host
+            .output_devices()
+            .map_err(|err| anyhow::anyhow!("Could not enumerate audio devices: {err}"))?
+            .find(|d| audio_device_name(d).as_deref() == Some(name))
+            .ok_or_else(|| anyhow::anyhow!("Audio device {name} is no longer available"))
+            .and_then(|d| open_output_stream_for_device(&d));
+        match named {
+            Ok(stream) => return Ok(stream),
+            Err(_) if allow_fallback_to_default => {}
+            Err(err) => return Err(err),
         }
     }
-
-    Err(anyhow::anyhow!(
-        "Audio device {} is no longer available",
-        device_name
-    ))
-}
-
-fn open_default_output_stream(
-    host: &rodio::cpal::Host,
-) -> anyhow::Result<(OutputStream, OutputStreamHandle, String)> {
-    let default_name = host
-        .default_output_device()
-        .and_then(|device| audio_device_name(&device));
+    let default_device = host.default_output_device();
+    let default_name = default_device.as_ref().and_then(audio_device_name);
     let mut last_error = None::<String>;
-
-    if let Some(device) = host.default_output_device() {
+    for device in default_device.into_iter().chain(
+        host.output_devices()
+            .into_iter()
+            .flatten()
+            .filter(|d| audio_device_name(d) != default_name),
+    ) {
         match open_output_stream_for_device(&device) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_error = Some(err.to_string()),
         }
     }
-
-    if let Ok(devices) = host.output_devices() {
-        for device in devices {
-            let Some(name) = audio_device_name(&device) else {
-                continue;
-            };
-            if default_name.as_ref() == Some(&name) {
-                continue;
-            }
-
-            match OutputStream::try_from_device(&device) {
-                Ok((stream, handle)) => return Ok((stream, handle, name)),
-                Err(err) => {
-                    last_error = Some(format!("Could not open audio device {}: {}", name, err));
-                }
-            }
-        }
-    }
-
     Err(anyhow::anyhow!(
         "{}",
         last_error.unwrap_or_else(|| "No audio output device is available".to_string())
     ))
-}
-
-fn restore_playback_on_handle(
-    handle: &OutputStreamHandle,
-    current_track_id: &Option<String>,
-    current_file_path: &Option<String>,
-    core: &Core,
-    sc_client: &Arc<SoundCloudClient>,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
-    start_at_secs: u64,
-) -> anyhow::Result<Option<(Sink, u64)>> {
-    if let Some(track_id) = current_track_id.as_deref() {
-        let track = core
-            .track(track_id)
-            .ok_or_else(|| anyhow::anyhow!("The selected track is no longer available"))?;
-
-        return prepare_track_sink_at(
-            handle,
-            &track,
-            sc_client,
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
-            start_at_secs,
-        )
-        .map(Some);
-    }
-
-    if let Some(path) = current_file_path.as_deref() {
-        let (sink, duration) = sink_from_local_file(
-            handle,
-            path,
-            fft_processor,
-            visualizer_tx,
-            visualizer_enabled,
-            volume,
-        )?;
-
-        if start_at_secs > 0 {
-            sink.try_seek(Duration::from_secs(start_at_secs))
-                .map_err(|err| {
-                    anyhow::anyhow!("Seek failed after reopening local file: {:?}", err)
-                })?;
-        }
-
-        return Ok(Some((sink, duration)));
-    }
-
-    Ok(None)
-}
-
-struct RebuiltOutput {
-    stream: OutputStream,
-    handle: OutputStreamHandle,
-    device_name: String,
-    sink: Option<Sink>,
-    duration: u64,
-    restore_error: Option<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rebuild_output_stream(
-    host: &rodio::cpal::Host,
-    preferred_device_name: Option<&str>,
-    allow_fallback_to_default: bool,
-    core: &Core,
-    sc_client: &Arc<SoundCloudClient>,
-    current_track_id: &Option<String>,
-    current_file_path: &Option<String>,
-    saved_position: u64,
-    was_playing: bool,
-    fft_processor: Arc<Mutex<FftProcessor>>,
-    visualizer_tx: Sender<Vec<f32>>,
-    visualizer_enabled: Arc<Mutex<bool>>,
-    volume: f32,
-) -> anyhow::Result<RebuiltOutput> {
-    let (stream, handle, device_name) = match preferred_device_name {
-        Some(name) => match open_named_output_stream(host, name) {
-            Ok(stream) => stream,
-            Err(err) if allow_fallback_to_default => {
-                let _ = err;
-                open_default_output_stream(host)?
-            }
-            Err(err) => return Err(err),
-        },
-        None => open_default_output_stream(host)?,
-    };
-
-    let mut restore_error = None;
-    let mut sink = None;
-    let mut duration = 0;
-
-    match restore_playback_on_handle(
-        &handle,
-        current_track_id,
-        current_file_path,
-        core,
-        sc_client,
-        fft_processor,
-        visualizer_tx,
-        visualizer_enabled,
-        volume,
-        saved_position,
-    ) {
-        Ok(Some((new_sink, new_duration))) => {
-            if !was_playing {
-                new_sink.pause();
-            }
-
-            duration = new_duration;
-            sink = Some(new_sink);
-        }
-        Ok(None) => {}
-        Err(err) => {
-            restore_error = Some(err.to_string());
-        }
-    }
-
-    Ok(RebuiltOutput {
-        stream,
-        handle,
-        device_name,
-        sink,
-        duration,
-        restore_error,
-    })
 }
 
 fn fill_autoplay_queue(core: &Core, sc_client: &Arc<SoundCloudClient>, seed: &Track) -> bool {
@@ -1736,9 +1230,9 @@ fn fill_autoplay_queue(core: &Core, sc_client: &Arc<SoundCloudClient>, seed: &Tr
         return false;
     }
 
-    let existing = core
-        .q_ids()
-        .into_iter()
+    let existing = queued
+        .iter()
+        .cloned()
         .chain(core.hist_ids())
         .chain(core.cur_id())
         .collect::<std::collections::HashSet<_>>();
@@ -1790,30 +1284,6 @@ fn maybe_seed_autoplay_queue(
     });
 }
 
-fn playback_completion_confirmed(
-    sink_empty: bool,
-    current_pos: u64,
-    current_duration: u64,
-    empty_since: &mut Option<Instant>,
-    now: Instant,
-) -> bool {
-    if !sink_empty {
-        *empty_since = None;
-        return false;
-    }
-
-    let first_empty_at = *empty_since.get_or_insert(now);
-    let near_track_end = current_duration > 0 && current_pos.saturating_add(1) >= current_duration;
-    near_track_end || now.duration_since(first_empty_at) >= PLAYBACK_FINISH_DEBOUNCE
-}
-
-fn has_restore_target(
-    current_track_id: &Option<String>,
-    current_file_path: &Option<String>,
-) -> bool {
-    current_track_id.is_some() || current_file_path.is_some()
-}
-
 fn restore_target_is_remote(core: &Core, current_track_id: &Option<String>) -> bool {
     current_track_id
         .as_deref()
@@ -1821,30 +1291,649 @@ fn restore_target_is_remote(core: &Core, current_track_id: &Option<String>) -> b
         .is_some_and(|track| track.is_sc())
 }
 
-fn output_recovery_needed(
-    has_stream_handle: bool,
-    current_device_name: Option<&str>,
-    available_devices: &[String],
-    device_missing_since: &mut Option<Instant>,
-    now: Instant,
-) -> bool {
-    if !has_stream_handle || current_device_name.is_none() {
-        *device_missing_since = None;
-        return true;
+enum SeekAttempt {
+    Ok,
+    Unsupported(String),
+    DeadStream,
+}
+
+struct AudioDriver {
+    core: Core,
+    sc_client: Arc<SoundCloudClient>,
+    tx: Sender<PlaybackCommand>,
+    position: Arc<Mutex<Option<(u64, u64, bool)>>>,
+    autoplay_tx: Sender<bool>,
+    repeat_tx: Sender<RepeatMode>,
+    shuffle_tx: Sender<bool>,
+    volume_tx: Sender<f32>,
+    devices_tx: Sender<Vec<(String, bool)>>,
+    msg_tx: Sender<String>,
+    host: rodio::cpal::Host,
+    stream: Option<OwnedOutputStream>,
+    stream_handle: Option<OutputStreamHandle>,
+    stream_monitor: Option<StreamMonitor>,
+    teardown: DropWorker<OwnedOutputStream>,
+    sink: Option<Arc<Sink>>,
+    fft_processor: Arc<Mutex<FftProcessor>>,
+    visualizer_tx: Sender<Vec<f32>>,
+    visualizer_enabled: Arc<Mutex<bool>>,
+    discord_rpc: crate::discord_rpc::SharedDiscordRpc,
+    media_session: Option<MediaSession>,
+    volume: f32,
+    last_device_check: Instant,
+    prepare_seq: u64,
+    state: PlayerState,
+}
+
+impl AudioDriver {
+    fn stream_is_alive(&mut self) -> bool {
+        self.stream_handle.is_some()
+            && self
+                .stream_monitor
+                .as_mut()
+                .is_some_and(StreamMonitor::is_alive)
     }
 
-    let current_device_name = current_device_name.unwrap();
-    let current_device_available = available_devices
-        .iter()
-        .any(|device| device == current_device_name);
-
-    if current_device_available {
-        *device_missing_since = None;
-        return false;
+    fn drop_output_stream(&mut self) {
+        self.stream_handle = None;
+        self.stream_monitor = None;
+        if let Some(mut stream) = self.stream.take() {
+            stream.begin_close();
+            self.teardown.enqueue(stream);
+        }
     }
 
-    let first_missing_at = *device_missing_since.get_or_insert(now);
-    now.duration_since(first_missing_at) >= OUTPUT_DEVICE_MISSING_GRACE
+    fn next_poll_timeout(&self, now: Instant) -> Option<Duration> {
+        const DEVICE_CHECK_INTERVAL: Duration = Duration::from_millis(750);
+        const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+        let playing = self.sink.is_some() && !self.state.is_paused;
+        if !playing && !self.state.needs_polling() {
+            return None;
+        }
+        let device_wait = DEVICE_CHECK_INTERVAL
+            .saturating_sub(now.saturating_duration_since(self.last_device_check));
+        if playing {
+            Some(device_wait.min(ACTIVE_POLL_INTERVAL))
+        } else {
+            Some(device_wait)
+        }
+    }
+
+    fn run(mut self, rx: Receiver<PlaybackCommand>) {
+        self.autoplay_tx.send(self.state.autoplay).ok();
+        self.repeat_tx.send(self.state.repeat_mode).ok();
+        self.shuffle_tx.send(self.state.shuffle_enabled).ok();
+        self.volume_tx.send(self.volume).ok();
+        self.sync_status(Instant::now());
+
+        loop {
+            let now = Instant::now();
+            let poll_timeout = self.next_poll_timeout(now);
+            let cmd = match poll_timeout {
+                None => match rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => break,
+                },
+                Some(wait) => match rx.recv_timeout(wait) {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+            };
+
+            if let Some(cmd) = cmd {
+                let cmd_now = Instant::now();
+                if !matches!(
+                    cmd,
+                    PlaybackCommand::Quit
+                        | PlaybackCommand::Prepared(..)
+                        | PlaybackCommand::SwitchDevice(_)
+                ) {
+                    let was_asleep = poll_timeout.is_none();
+                    let stream_alive = self.stream_is_alive();
+                    let force_check = was_asleep
+                        || !stream_alive
+                        || cmd_now.saturating_duration_since(self.last_device_check)
+                            >= Duration::from_millis(750)
+                        || matches!(
+                            cmd,
+                            PlaybackCommand::SeekTo(_)
+                                | PlaybackCommand::SkipForward(_)
+                                | PlaybackCommand::SkipBackward(_)
+                                | PlaybackCommand::Prev
+                        );
+                    if force_check {
+                        self.last_device_check = cmd_now;
+                        let devices = list_output_device_names(&self.host);
+                        let effects = self.state.sync_output_on_wake(
+                            &devices,
+                            stream_alive,
+                            was_asleep,
+                            cmd_now,
+                            &self.core,
+                        );
+                        self.apply_effects(effects);
+                    }
+                }
+                if self.handle_command(cmd, Instant::now()) {
+                    break;
+                }
+                self.sync_status(Instant::now());
+                continue;
+            }
+
+            let tick_now = Instant::now();
+            let sink_empty = self
+                .sink
+                .as_ref()
+                .is_some_and(|s| !s.is_paused() && s.empty());
+            let stream_alive = self.stream_is_alive();
+            let available_devices = if !stream_alive
+                || tick_now.saturating_duration_since(self.last_device_check)
+                    >= Duration::from_millis(750)
+            {
+                self.last_device_check = tick_now;
+                Some(list_output_device_names(&self.host))
+            } else {
+                None
+            };
+            self.dispatch(Event::Tick {
+                now: tick_now,
+                sink_empty,
+                available_devices,
+                stream_alive,
+            });
+            self.sync_status(Instant::now());
+        }
+        self.apply_effect(Effect::ClearDiscord);
+        self.drop_output_stream();
+    }
+
+    fn sync_status(&mut self, now: Instant) {
+        let pos = self.state.position_at(now);
+        let is_playing = self
+            .sink
+            .as_ref()
+            .is_some_and(|s| !s.is_paused() && !s.empty());
+        *self.position.lock().unwrap() = Some((pos, self.state.current_duration, is_playing));
+        if let Some(session) = self.media_session.as_mut() {
+            let track = self.core.cur_id().and_then(|id| self.core.track(&id));
+            session.sync(track.as_ref(), pos, is_playing, self.volume);
+        }
+    }
+
+    fn dispatch(&mut self, event: Event) {
+        let effects = self.state.apply(event, &self.core);
+        self.apply_effects(effects);
+    }
+
+    fn apply_effects(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            self.apply_effect(effect);
+        }
+    }
+
+    fn apply_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::Prepare {
+                id,
+                offset,
+                paused,
+                preserve_on_error,
+            } => self.spawn_prepare(id, offset, paused, preserve_on_error),
+            Effect::PlaySink => {
+                if let Some(ref s) = self.sink {
+                    s.play();
+                }
+            }
+            Effect::PauseSink => {
+                if let Some(ref s) = self.sink {
+                    s.pause();
+                }
+            }
+            Effect::DropSink => self.sink = None,
+            Effect::RestoreSink(position) => self.restore_sink(position, false, false),
+            Effect::RestartInPlace(id) => {
+                if matches!(
+                    self.try_seek_active_sink(0, true),
+                    SeekAttempt::Unsupported(_)
+                ) {
+                    if let Some(id) = id {
+                        self.dispatch(Event::PlayTrack(id, TrackStartMode::InQueue));
+                    }
+                }
+            }
+            Effect::SeedAutoplay { seed_id, sync } => {
+                if let Some(seed) = self.core.track(&seed_id) {
+                    if sync {
+                        fill_autoplay_queue(&self.core, &self.sc_client, &seed);
+                    } else {
+                        maybe_seed_autoplay_queue(
+                            &self.core,
+                            &self.sc_client,
+                            &seed,
+                            self.state.autoplay,
+                        );
+                    }
+                }
+                if sync {
+                    let next = self.state.complete_advance(&self.core);
+                    self.apply_effects(next);
+                }
+            }
+            Effect::PrefetchNext => prefetch_next_remote_track(&self.core, &self.sc_client),
+            Effect::RecoverOutput {
+                previous_device,
+                saved_pos,
+                was_playing,
+            } => {
+                let preferred = previous_device.clone();
+                self.rebuild_output(
+                    preferred.as_deref(),
+                    true,
+                    previous_device,
+                    saved_pos,
+                    was_playing,
+                );
+            }
+            Effect::RetryOutputRestore => {
+                self.restore_sink(self.state.elapsed_before_pause, self.state.is_paused, true)
+            }
+            Effect::UpdateDiscord(id) => self.set_discord(self.core.track(&id).as_ref()),
+            Effect::ClearDiscord => self.set_discord(None),
+            Effect::NotifyAutoplay(v) => drop(self.autoplay_tx.send(v)),
+            Effect::NotifyRepeat(v) => drop(self.repeat_tx.send(v)),
+            Effect::NotifyShuffle(v) => drop(self.shuffle_tx.send(v)),
+            Effect::Message(msg) => drop(self.msg_tx.send(msg)),
+        }
+    }
+
+    fn set_discord(&self, track: Option<&Track>) {
+        if let Ok(mut guard) = self.discord_rpc.lock() {
+            if let Some(rpc) = guard.as_mut() {
+                match track {
+                    Some(t) => rpc.update(&t.title, t.artist.as_deref()),
+                    None => rpc.clear(),
+                }
+            }
+        }
+    }
+
+    fn sink_env(&self) -> SinkEnv {
+        SinkEnv {
+            fft_processor: self.fft_processor.clone(),
+            visualizer_tx: self.visualizer_tx.clone(),
+            visualizer_enabled: self.visualizer_enabled.clone(),
+            volume: self.volume,
+            source_pulls: self
+                .stream_monitor
+                .as_ref()
+                .map(StreamMonitor::source_pulls),
+        }
+    }
+
+    fn spawn_prepare(&mut self, id: String, offset: u64, paused: bool, preserve_on_error: bool) {
+        let (Some(track), Some(handle)) = (self.core.track(&id), self.stream_handle.as_ref())
+        else {
+            return;
+        };
+        self.prepare_seq = self.prepare_seq.wrapping_add(1);
+        let seq = self.prepare_seq;
+        let tx = self.tx.clone();
+        let sc_client = Arc::clone(&self.sc_client);
+        let handle = handle.clone();
+        let env = self.sink_env();
+        thread::spawn(move || {
+            let res = prepare_track_sink_at(&handle, &track, &sc_client, &env, offset)
+                .map(|(new_sink, duration)| {
+                    new_sink.pause();
+                    (new_sink, duration)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(PlaybackCommand::Prepared(
+                res,
+                track.id,
+                offset,
+                paused,
+                preserve_on_error,
+                seq,
+            ));
+        });
+    }
+
+    fn try_restore_sink(&mut self, position: u64, paused: bool) -> anyhow::Result<Option<u64>> {
+        let Some(handle) = self.stream_handle.as_ref() else {
+            return Ok(None);
+        };
+        let env = self.sink_env();
+        let restored = if let Some(track_id) = self.core.cur_id() {
+            let track = self
+                .core
+                .track(&track_id)
+                .ok_or_else(|| anyhow::anyhow!("The selected track is no longer available"))?;
+            Some(prepare_track_sink_at(
+                handle,
+                &track,
+                &self.sc_client,
+                &env,
+                position,
+            )?)
+        } else if let Some(path) = self.state.current_file_path.as_deref() {
+            Some(sink_from_local_file(handle, path, position, &env)?)
+        } else {
+            None
+        };
+        Ok(restored.map(|(new_sink, duration)| {
+            if paused {
+                new_sink.pause();
+            } else {
+                new_sink.play();
+            }
+            self.sink = Some(Arc::new(new_sink));
+            duration
+        }))
+    }
+
+    fn restore_sink(&mut self, position: u64, paused: bool, retry: bool) {
+        let cur_id = self.core.cur_id();
+        match self.try_restore_sink(position, paused) {
+            Ok(Some(duration)) => {
+                self.state
+                    .finish_remote_restore(duration, paused, Instant::now());
+            }
+            Ok(None) if retry => self.state.waiting_for_output_recovery = false,
+            Ok(None) => {}
+            Err(err) if retry => {
+                if !restore_target_is_remote(&self.core, &cur_id) {
+                    self.state.waiting_for_output_recovery = false;
+                    let _ = self.msg_tx.send(err.to_string());
+                }
+            }
+            Err(err) => {
+                let _ = self.msg_tx.send(err.to_string());
+            }
+        }
+    }
+
+    fn rebuild_output(
+        &mut self,
+        preferred_device: Option<&str>,
+        allow_fallback: bool,
+        previous_device_name: Option<String>,
+        saved_position: u64,
+        was_playing: bool,
+    ) {
+        self.sink = None;
+        self.drop_output_stream();
+        let saved_track_id = self.core.cur_id();
+        match OwnedOutputStream::open(preferred_device.map(str::to_owned), allow_fallback) {
+            Ok((stream, handle, device_name, monitor)) => {
+                self.stream = Some(stream);
+                self.stream_handle = Some(handle);
+                self.stream_monitor = Some(monitor);
+                let mut restore_error = None;
+                let restored_duration = match self.try_restore_sink(saved_position, !was_playing) {
+                    Ok(duration) => duration,
+                    Err(err) => {
+                        restore_error = Some(err.to_string());
+                        None
+                    }
+                };
+                let still_remote = restore_target_is_remote(&self.core, &saved_track_id);
+                self.state.finish_output_rebuild(
+                    device_name.clone(),
+                    restored_duration,
+                    was_playing,
+                    still_remote,
+                    Instant::now(),
+                );
+                if allow_fallback {
+                    let msg = match previous_device_name {
+                        Some(old) if old == device_name => {
+                            format!("audio output restored on {device_name}")
+                        }
+                        Some(old) => {
+                            format!("audio device {old} disconnected, switched to {device_name}")
+                        }
+                        None => format!("audio output connected: {device_name}"),
+                    };
+                    let _ = self.msg_tx.send(msg);
+                }
+                if let Some(err) = restore_error {
+                    let _ = self.msg_tx.send(err);
+                }
+            }
+            Err(err) => {
+                if !allow_fallback || !self.state.waiting_for_output_recovery {
+                    let msg = if allow_fallback {
+                        format!("audio output unavailable; waiting for another device ({err})")
+                    } else {
+                        err.to_string()
+                    };
+                    let _ = self.msg_tx.send(msg);
+                }
+                self.state.mark_output_unavailable();
+            }
+        }
+    }
+
+    fn defer_seek(&mut self, target_secs: u64, resume: bool) {
+        self.sink = None;
+        self.state.defer_sink_seek(target_secs, resume, &self.core);
+        if self.state.has_restore_target(&self.core) {
+            self.msg_tx.send(NO_OUTPUT_MSG.to_string()).ok();
+        }
+    }
+
+    fn handle_play_file(&mut self, path: String) {
+        let effects = self.state.reset_for_file(path.clone(), &self.core);
+        self.apply_effects(effects);
+        self.sink = None;
+        let Some(handle) = self
+            .stream_handle
+            .as_ref()
+            .filter(|_| self.state.missing_device_since.is_none())
+        else {
+            self.state.mark_output_unavailable();
+            self.msg_tx.send(NO_OUTPUT_MSG.to_string()).ok();
+            return;
+        };
+        let env = self.sink_env();
+        match sink_from_local_file(handle, &path, 0, &env) {
+            Ok((new_sink, duration)) => {
+                self.sink = Some(Arc::new(new_sink));
+                self.state.has_sink = true;
+                self.state.current_duration = duration;
+                self.state.playback_start = Some(Instant::now());
+            }
+            Err(err) => {
+                self.state.current_file_path = None;
+                self.msg_tx.send(err.to_string()).ok();
+            }
+        }
+    }
+
+    fn try_seek_active_sink(&mut self, target_secs: u64, resume: bool) -> SeekAttempt {
+        if self.state.missing_device_since.is_some() || !self.stream_is_alive() {
+            self.defer_seek(target_secs, resume);
+            return SeekAttempt::DeadStream;
+        }
+        let Some(active_sink) = self.sink.as_ref() else {
+            return SeekAttempt::Unsupported("No active sink".to_string());
+        };
+        match try_seek_with_timeout(
+            active_sink,
+            Duration::from_secs(target_secs),
+            TRY_SEEK_TIMEOUT,
+        ) {
+            Some(Ok(())) => {
+                self.state.elapsed_before_pause = target_secs;
+                if resume {
+                    self.state.is_paused = false;
+                    self.state.playback_start = Some(Instant::now());
+                    active_sink.play();
+                } else {
+                    self.state.playback_start = (!self.state.is_paused).then_some(Instant::now());
+                }
+                SeekAttempt::Ok
+            }
+            Some(Err(err)) => SeekAttempt::Unsupported(format!("{err:?}")),
+            None => {
+                self.drop_output_stream();
+                self.state.begin_output_rebuild(Instant::now(), &self.core);
+                self.defer_seek(target_secs, resume);
+                SeekAttempt::DeadStream
+            }
+        }
+    }
+
+    fn handle_seek(&mut self, target: u64) {
+        let new_pos = if self.state.current_duration > 0 {
+            target.min(self.state.current_duration)
+        } else {
+            target
+        };
+        let is_remote = restore_target_is_remote(&self.core, &self.core.cur_id());
+        if self.state.missing_device_since.is_some()
+            || self.stream_handle.is_none()
+            || (is_remote && !self.stream_is_alive())
+        {
+            self.defer_seek(new_pos, false);
+            return;
+        }
+        if is_remote {
+            if let Some(id) = self.core.cur_id() {
+                self.msg_tx
+                    .send("Seeking YouTube audio...".to_string())
+                    .ok();
+                self.state.preparing_track_id = Some(id.clone());
+                self.spawn_prepare(id, new_pos, self.state.is_paused, true);
+            }
+            return;
+        }
+        if self.sink.is_none() {
+            self.state.elapsed_before_pause = new_pos;
+            self.state.playback_start = None;
+            self.restore_sink(new_pos, self.state.is_paused, false);
+            return;
+        }
+        if let SeekAttempt::Unsupported(err) = self.try_seek_active_sink(new_pos, false) {
+            self.msg_tx.send(format!("Seek failed: {err}")).ok();
+        }
+    }
+
+    fn handle_command(&mut self, cmd: PlaybackCommand, now: Instant) -> bool {
+        match cmd {
+            PlaybackCommand::PlayIndex(idx) => {
+                if let Some(track) = self.core.track_at(idx) {
+                    self.dispatch(Event::PlayTrack(track.id, TrackStartMode::Direct));
+                }
+            }
+            PlaybackCommand::PlayTrack(id) => {
+                self.dispatch(Event::PlayTrack(id, TrackStartMode::InQueue))
+            }
+            PlaybackCommand::PlayNow(id) => {
+                self.dispatch(Event::PlayTrack(id, TrackStartMode::ClearQueue))
+            }
+            PlaybackCommand::PlayCollection {
+                ids,
+                start_index,
+                kind,
+            } => self.dispatch(Event::PlayCollection(ids, start_index, kind)),
+            PlaybackCommand::PrefetchTrack(id) => {
+                if self.core.cur_id().as_deref() != Some(id.as_str()) {
+                    if let Some(track) = self.core.track(&id).filter(|t| t.is_sc()) {
+                        let sc = Arc::clone(&self.sc_client);
+                        thread::spawn(move || prefetch_remote_track_bytes(&sc, track));
+                    }
+                }
+            }
+            PlaybackCommand::PlayFile(path) => self.handle_play_file(path),
+            PlaybackCommand::Pause => self.dispatch(Event::Pause(now)),
+            PlaybackCommand::Resume => self.dispatch(Event::Resume(now)),
+            PlaybackCommand::TogglePause => self.dispatch(Event::TogglePause(now)),
+            PlaybackCommand::Stop => self.dispatch(Event::Stop),
+            PlaybackCommand::Enqueue(id) => self.core.enqueue(id),
+            PlaybackCommand::EnqueueMany(ids) => {
+                ids.into_iter().for_each(|id| self.core.enqueue(id))
+            }
+            PlaybackCommand::ClearQueue => self.dispatch(Event::ClearQueue),
+            PlaybackCommand::Next => self.dispatch(Event::Next),
+            PlaybackCommand::Prev => self.dispatch(Event::Prev(now)),
+            PlaybackCommand::VolumeUp => self.set_volume((self.volume + 0.1).min(1.0)),
+            PlaybackCommand::VolumeDown => self.set_volume((self.volume - 0.1).max(0.0)),
+            PlaybackCommand::SetVolume(v) => self.set_volume(v.clamp(0.0, 1.0)),
+            PlaybackCommand::ToggleMute => {
+                if let Some(ref s) = self.sink {
+                    s.set_volume(if s.volume() > 0.0 { 0.0 } else { self.volume });
+                }
+            }
+            PlaybackCommand::SkipForward(secs) => {
+                self.handle_seek(self.state.position_at(now).saturating_add(secs));
+            }
+            PlaybackCommand::SkipBackward(secs) => {
+                self.handle_seek(self.state.position_at(now).saturating_sub(secs));
+            }
+            PlaybackCommand::SeekTo(target) => self.handle_seek(target),
+            PlaybackCommand::ToggleVisualizer => {
+                let mut enabled = self.visualizer_enabled.lock().unwrap();
+                *enabled = !*enabled;
+            }
+            PlaybackCommand::ToggleAutoplay => self.dispatch(Event::ToggleAutoplay),
+            PlaybackCommand::SetAutoplay(enabled) => self.dispatch(Event::SetAutoplay(enabled)),
+            PlaybackCommand::ToggleRepeat => self.dispatch(Event::ToggleRepeat),
+            PlaybackCommand::ToggleShuffle => self.dispatch(Event::ToggleShuffle),
+            PlaybackCommand::ListDevices => self.list_devices(),
+            PlaybackCommand::SwitchDevice(name) => {
+                let (saved_pos, was_playing) = self.state.begin_output_rebuild(now, &self.core);
+                self.rebuild_output(Some(&name), false, None, saved_pos, was_playing);
+            }
+            PlaybackCommand::Prepared(res, id, offset, paused, preserve_on_error, seq) => {
+                if seq == self.prepare_seq
+                    && self.state.preparing_track_id.as_deref() == Some(id.as_str())
+                {
+                    let result = match res {
+                        Ok((new_sink, duration)) => {
+                            self.sink = Some(Arc::new(new_sink));
+                            Ok(duration)
+                        }
+                        Err(err) => Err(err),
+                    };
+                    self.dispatch(Event::Prepared {
+                        id,
+                        offset,
+                        paused,
+                        preserve_on_error,
+                        result,
+                        now,
+                    });
+                }
+            }
+            PlaybackCommand::Quit => return true,
+        }
+        false
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+        if let Some(ref s) = self.sink {
+            s.set_volume(volume);
+        }
+        self.volume_tx.send(volume).ok();
+    }
+
+    fn list_devices(&self) {
+        let mut devices: Vec<_> = list_output_device_names(&self.host)
+            .into_iter()
+            .map(|name| {
+                let current = self.state.current_device_name.as_ref() == Some(&name);
+                (name, current)
+            })
+            .collect();
+        devices.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.devices_tx.send(devices).ok();
+    }
 }
 
 pub fn start_audio_thread(
@@ -1852,1152 +1941,65 @@ pub fn start_audio_thread(
     sc_client: Arc<SoundCloudClient>,
     autoplay_initial: bool,
 ) -> PlaybackHandle {
-    let (tx, rx): (Sender<PlaybackCommand>, Receiver<PlaybackCommand>) = mpsc::channel();
-    let tx_clone = tx.clone();
+    let (tx, rx) = mpsc::channel();
     let position = Arc::new(Mutex::new(None));
-    let position_clone = position.clone();
+    let (autoplay_tx, autoplay_rx) = mpsc::channel();
+    let (repeat_tx, repeat_rx) = mpsc::channel();
+    let (shuffle_tx, shuffle_rx) = mpsc::channel();
+    let (volume_tx, volume_rx) = mpsc::channel();
+    let (visualizer_tx, visualizer_rx) = mpsc::channel();
+    let (devices_tx, devices_rx) = mpsc::channel();
+    let (msg_tx, msg_rx) = mpsc::channel();
 
-    let (autoplay_tx, autoplay_rx): (Sender<bool>, Receiver<bool>) = mpsc::channel();
-    let (repeat_tx, repeat_rx): (Sender<RepeatMode>, Receiver<RepeatMode>) = mpsc::channel();
-    let (shuffle_tx, shuffle_rx): (Sender<bool>, Receiver<bool>) = mpsc::channel();
-    let (volume_tx, volume_rx): (Sender<f32>, Receiver<f32>) = mpsc::channel();
-    let (visualizer_tx, visualizer_rx): (Sender<Vec<f32>>, Receiver<Vec<f32>>) = mpsc::channel();
-    let (devices_tx, devices_rx) = mpsc::channel::<Vec<(String, bool)>>();
-    let (msg_tx, msg_rx) = mpsc::channel::<String>();
-
+    let driver_tx = tx.clone();
+    let driver_pos = position.clone();
     thread::spawn(move || {
         let host = rodio::cpal::default_host();
-        let mut _stream: Option<OutputStream> = None;
-        let mut stream_handle: Option<OutputStreamHandle> = None;
-        let mut current_device_name: Option<String> = None;
-
-        if let Ok((stream, handle, device_name)) = open_default_output_stream(&host) {
-            _stream = Some(stream);
-            stream_handle = Some(handle);
-            current_device_name = Some(device_name);
-        }
-
-        let mut sink: Option<Sink> = None;
-        let mut current_track_id: Option<String> = None;
-        let mut current_file_path: Option<String> = None;
-        let mut current_duration: u64 = 0;
-        let mut volume = 1.0f32;
-        let mut autoplay = autoplay_initial;
-        let mut repeat_mode = RepeatMode::Off;
-        let mut shuffle_enabled = false;
-        let mut active_collection = None::<ActiveCollection>;
-        let mut queue_before_shuffle = None::<Vec<String>>;
-        let mut elapsed_before_pause: u64 = 0;
-        let mut playback_start: Option<Instant> = None;
-        let mut is_paused = false;
-        let mut last_finished_track_id: Option<String> = None;
-        let mut preparing_track_id: Option<String> = None;
-        let mut waiting_for_output_recovery = stream_handle.is_none();
-        let mut last_device_check = Instant::now();
-        let mut empty_sink_since = None::<Instant>;
-        let mut missing_device_since = None::<Instant>;
-
-        let fft_processor = Arc::new(Mutex::new(FftProcessor::new(2048)));
-        let visualizer_enabled = Arc::new(Mutex::new(false));
-
-        let discord_rpc = crate::discord_rpc::init();
-        let mut media_session = match MediaSession::new(tx_clone.clone()) {
+        let (stream, stream_handle, device_name, stream_monitor) =
+            match OwnedOutputStream::open(None, true) {
+                Ok((stream, handle, name, monitor)) => {
+                    (Some(stream), Some(handle), Some(name), Some(monitor))
+                }
+                Err(_) => (None, None, None, None),
+            };
+        let media_session = match MediaSession::new(driver_tx.clone()) {
             Ok(session) => session,
             Err(err) => {
                 msg_tx
-                    .send(format!("media controls unavailable: {}", err))
+                    .send(format!("media controls unavailable: {err}"))
                     .ok();
                 None
             }
         };
-
-        autoplay_tx.send(autoplay).ok();
-        repeat_tx.send(repeat_mode).ok();
-        shuffle_tx.send(shuffle_enabled).ok();
-        volume_tx.send(volume).ok();
-
-        loop {
-            let mut current_pos = if let Some(ref _s) = sink {
-                if is_paused {
-                    elapsed_before_pause
-                } else if let Some(start) = playback_start {
-                    elapsed_before_pause + start.elapsed().as_secs()
-                } else {
-                    elapsed_before_pause
-                }
-            } else {
-                elapsed_before_pause
-            };
-            if current_duration > 0 {
-                current_pos = current_pos.min(current_duration);
-            }
-            let loop_now = Instant::now();
-            let sink_empty = sink
-                .as_ref()
-                .map(|s| !s.is_paused() && s.empty())
-                .unwrap_or(false);
-            let mut playback_finished = playback_completion_confirmed(
-                sink_empty,
-                current_pos,
-                current_duration,
-                &mut empty_sink_since,
-                loop_now,
-            );
-            let is_playing = sink
-                .as_ref()
-                .map(|s| !s.is_paused() && !s.empty())
-                .unwrap_or(false);
-            if playback_finished && current_duration > 0 {
-                current_pos = current_duration;
-                elapsed_before_pause = current_duration;
-            }
-            *position_clone.lock().unwrap() = Some((current_pos, current_duration, is_playing));
-            if let Some(session) = media_session.as_mut() {
-                let track = current_track_id.as_ref().and_then(|id| core.track(id));
-                session.sync(track.as_ref(), current_pos, is_playing, volume);
-            }
-
-            if last_device_check.elapsed() >= Duration::from_millis(750) {
-                last_device_check = Instant::now();
-
-                let available_devices = list_output_device_names(&host);
-                let needs_output_recovery = output_recovery_needed(
-                    stream_handle.is_some(),
-                    current_device_name.as_deref(),
-                    &available_devices,
-                    &mut missing_device_since,
-                    loop_now,
-                );
-
-                if needs_output_recovery {
-                    playback_finished = false;
-                    let previous_device_name = current_device_name.clone();
-                    let saved_track_id = current_track_id.clone();
-                    let saved_file_path = current_file_path.clone();
-                    let saved_position = current_pos;
-                    let was_playing = !is_paused
-                        && (sink.is_some()
-                            || has_restore_target(&saved_track_id, &saved_file_path));
-
-                    preparing_track_id = None;
-                    sink = None;
-                    _stream = None;
-                    stream_handle = None;
-                    current_device_name = None;
-                    elapsed_before_pause = saved_position;
-                    playback_start = None;
-
-                    match rebuild_output_stream(
-                        &host,
-                        None,
-                        true,
-                        &core,
-                        &sc_client,
-                        &saved_track_id,
-                        &saved_file_path,
-                        saved_position,
-                        was_playing,
-                        fft_processor.clone(),
-                        visualizer_tx.clone(),
-                        visualizer_enabled.clone(),
-                        volume,
-                    ) {
-                        Ok(recovered) => {
-                            _stream = Some(recovered.stream);
-                            stream_handle = Some(recovered.handle);
-                            current_device_name = Some(recovered.device_name.clone());
-                            sink = recovered.sink;
-                            if sink.is_some() {
-                                current_duration = recovered.duration;
-                                is_paused = !was_playing;
-                                playback_start = if was_playing {
-                                    Some(Instant::now())
-                                } else {
-                                    None
-                                };
-                            }
-                            waiting_for_output_recovery =
-                                sink.is_none() && restore_target_is_remote(&core, &saved_track_id);
-
-                            let recovery_msg = if let Some(old_name) = previous_device_name {
-                                if old_name == recovered.device_name {
-                                    format!("audio output restored on {}", recovered.device_name)
-                                } else {
-                                    format!(
-                                        "audio device {} disconnected, switched to {}",
-                                        old_name, recovered.device_name
-                                    )
-                                }
-                            } else {
-                                format!("audio output connected: {}", recovered.device_name)
-                            };
-                            msg_tx.send(recovery_msg).ok();
-
-                            if let Some(err) = recovered.restore_error {
-                                msg_tx.send(err).ok();
-                            }
-                        }
-                        Err(err) => {
-                            if !waiting_for_output_recovery {
-                                msg_tx
-                                    .send(format!(
-                                        "audio output unavailable; waiting for another device ({})",
-                                        err
-                                    ))
-                                    .ok();
-                                waiting_for_output_recovery = true;
-                            }
-                        }
-                    }
-                } else if waiting_for_output_recovery
-                    && sink.is_none()
-                    && preparing_track_id.is_none()
-                    && restore_target_is_remote(&core, &current_track_id)
-                {
-                    let Some(handle) = stream_handle.as_ref() else {
-                        continue;
-                    };
-
-                    match restore_playback_on_handle(
-                        handle,
-                        &current_track_id,
-                        &current_file_path,
-                        &core,
-                        &sc_client,
-                        fft_processor.clone(),
-                        visualizer_tx.clone(),
-                        visualizer_enabled.clone(),
-                        volume,
-                        elapsed_before_pause,
-                    ) {
-                        Ok(Some((new_sink, duration))) => {
-                            current_duration = duration;
-                            if is_paused {
-                                new_sink.pause();
-                                playback_start = None;
-                            } else {
-                                new_sink.play();
-                                playback_start = Some(Instant::now());
-                            }
-                            sink = Some(new_sink);
-                            waiting_for_output_recovery = false;
-                            last_finished_track_id = None;
-                        }
-                        Ok(None) => {
-                            waiting_for_output_recovery = false;
-                        }
-                        Err(_) => {}
-                    }
-                } else {
-                    waiting_for_output_recovery = false;
-                }
-            }
-
-            if playback_finished {
-                if let Some(current_id) = current_track_id.clone() {
-                    if last_finished_track_id.as_deref() != Some(current_id.as_str()) {
-                        if repeat_mode == RepeatMode::One {
-                            last_finished_track_id = Some(current_id.clone());
-                            tx_clone.send(PlaybackCommand::PlayTrack(current_id)).ok();
-                            continue;
-                        }
-                        if core.q_ids().len() < AUTOPLAY_REFILL_THRESHOLD && autoplay {
-                            if let Some(seed) = core.track(&current_id) {
-                                fill_autoplay_queue(&core, &sc_client, &seed);
-                            }
-                        }
-                        let mut next_id = core.dequeue();
-                        if next_id.is_none() {
-                            if let Some(collection) = active_collection.as_mut() {
-                                if repeat_mode == RepeatMode::All {
-                                    collection.restart_cycle(shuffle_enabled);
-                                    sync_collection_queue(&core, collection, &[]);
-                                    next_id = collection.current_id().map(ToOwned::to_owned);
-                                }
-                            } else if repeat_mode == RepeatMode::All {
-                                next_id = Some(current_id.clone());
-                            }
-                        }
-                        if let Some(next_id) = next_id {
-                            last_finished_track_id = Some(current_id);
-                            tx_clone.send(PlaybackCommand::PlayTrack(next_id)).ok();
-                            continue;
-                        }
-                        last_finished_track_id = Some(current_id);
-                    }
-                }
-            }
-
-            if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(50)) {
-                match cmd {
-                    PlaybackCommand::PlayIndex(idx) => {
-                        let track = core.track_at(idx);
-                        if let Some(track) = track {
-                            active_collection = None;
-                            if shuffle_enabled {
-                                shuffle_enabled = false;
-                                shuffle_tx.send(false).ok();
-                            }
-                            preparing_track_id = None;
-                            current_track_id = Some(track.id.clone());
-                            current_file_path = track
-                                .path
-                                .clone()
-                                .map(|path| path.to_string_lossy().to_string());
-                            current_duration = track.dur.unwrap_or(0);
-                            core.set_cur(Some(track.id.clone()));
-                            is_paused = false;
-                            elapsed_before_pause = 0;
-                            playback_start = None;
-                            last_finished_track_id = None;
-                            let Some(handle) = stream_handle.as_ref() else {
-                                sink = None;
-                                msg_tx
-                                    .send(
-                                        "No audio output available; waiting for another device"
-                                            .to_string(),
-                                    )
-                                    .ok();
-                                continue;
-                            };
-
-                            sink = None;
-                            if track.is_sc() {
-                                msg_tx.send("Buffering YouTube audio...".to_string()).ok();
-                            }
-
-                            preparing_track_id = Some(track.id.clone());
-                            let tx = tx_clone.clone();
-                            let sc_client = Arc::clone(&sc_client);
-                            let handle = handle.clone();
-                            let fft_processor = fft_processor.clone();
-                            let visualizer_tx = visualizer_tx.clone();
-                            let visualizer_enabled = visualizer_enabled.clone();
-                            let track_clone = track.clone();
-
-                            thread::spawn(move || {
-                                let res = prepare_track_sink(
-                                    &handle,
-                                    &track_clone,
-                                    &sc_client,
-                                    fft_processor,
-                                    visualizer_tx,
-                                    visualizer_enabled,
-                                    volume,
-                                )
-                                .map(|(new_sink, duration)| {
-                                    new_sink.pause();
-                                    (new_sink, duration)
-                                })
-                                .map_err(|e| e.to_string());
-                                let _ = tx.send(PlaybackCommand::Prepared(
-                                    res,
-                                    track_clone.id,
-                                    0,
-                                    false,
-                                    false,
-                                ));
-                            });
-                        }
-                    }
-                    PlaybackCommand::PlayTrack(id) => {
-                        if let Some(track) = core.track(&id) {
-                            let in_active_collection = active_collection
-                                .as_ref()
-                                .is_some_and(|collection| collection.contains(&id));
-                            if let Some(collection) = active_collection.as_mut() {
-                                if in_active_collection {
-                                    collection.set_current(&id);
-                                } else {
-                                    active_collection = None;
-                                }
-                            }
-                            if active_collection.is_none() && shuffle_enabled {
-                                shuffle_enabled = false;
-                                shuffle_tx.send(false).ok();
-                            }
-                            preparing_track_id = None;
-                            current_track_id = Some(id.clone());
-                            current_file_path = track
-                                .path
-                                .clone()
-                                .map(|path| path.to_string_lossy().to_string());
-                            current_duration = track.dur.unwrap_or(0);
-                            core.set_cur(Some(id.clone()));
-                            is_paused = false;
-                            elapsed_before_pause = 0;
-                            playback_start = None;
-                            last_finished_track_id = None;
-                            let Some(handle) = stream_handle.as_ref() else {
-                                sink = None;
-                                msg_tx
-                                    .send(
-                                        "No audio output available; waiting for another device"
-                                            .to_string(),
-                                    )
-                                    .ok();
-                                continue;
-                            };
-
-                            sink = None;
-                            if track.is_sc() {
-                                msg_tx.send("Buffering YouTube audio...".to_string()).ok();
-                            }
-
-                            preparing_track_id = Some(id.clone());
-                            let tx = tx_clone.clone();
-                            let sc_client = Arc::clone(&sc_client);
-                            let handle = handle.clone();
-                            let fft_processor = fft_processor.clone();
-                            let visualizer_tx = visualizer_tx.clone();
-                            let visualizer_enabled = visualizer_enabled.clone();
-                            let track_clone = track.clone();
-
-                            thread::spawn(move || {
-                                let res = prepare_track_sink(
-                                    &handle,
-                                    &track_clone,
-                                    &sc_client,
-                                    fft_processor,
-                                    visualizer_tx,
-                                    visualizer_enabled,
-                                    volume,
-                                )
-                                .map(|(new_sink, duration)| {
-                                    new_sink.pause();
-                                    (new_sink, duration)
-                                })
-                                .map_err(|e| e.to_string());
-                                let _ = tx.send(PlaybackCommand::Prepared(
-                                    res,
-                                    track_clone.id,
-                                    0,
-                                    false,
-                                    false,
-                                ));
-                            });
-
-                            if let Ok(mut rpc) = discord_rpc.lock() {
-                                if let Some(rpc) = rpc.as_mut() {
-                                    rpc.update(&track.title, track.artist.as_deref());
-                                }
-                            }
-                        } else {
-                            msg_tx
-                                .send("The selected track is no longer available".to_string())
-                                .ok();
-                        }
-                    }
-                    PlaybackCommand::PlayNow(id) => {
-                        core.clear_queue();
-                        active_collection = None;
-                        queue_before_shuffle = None;
-                        if shuffle_enabled {
-                            shuffle_enabled = false;
-                            shuffle_tx.send(false).ok();
-                        }
-                        last_finished_track_id = None;
-                        tx_clone.send(PlaybackCommand::PlayTrack(id)).ok();
-                    }
-                    PlaybackCommand::PrefetchTrack(id) => {
-                        let Some(track) = core.track(&id) else {
-                            continue;
-                        };
-                        if !track.is_sc() || current_track_id.as_deref() == Some(id.as_str()) {
-                            continue;
-                        }
-                        let sc_client = Arc::clone(&sc_client);
-                        thread::spawn(move || prefetch_remote_track_bytes(&sc_client, track));
-                    }
-                    PlaybackCommand::PlayCollection {
-                        ids,
-                        start_index,
-                        kind,
-                    } => {
-                        let active =
-                            match ActiveCollection::new(ids, start_index, kind, shuffle_enabled) {
-                                Some(active) => active,
-                                None => {
-                                    msg_tx
-                                        .send(
-                                            "That collection does not contain any playable tracks"
-                                                .to_string(),
-                                        )
-                                        .ok();
-                                    continue;
-                                }
-                            };
-
-                        if !active.is_playlist() && shuffle_enabled {
-                            shuffle_enabled = false;
-                            shuffle_tx.send(false).ok();
-                        }
-
-                        let Some(track_id) = active.current_id().map(ToOwned::to_owned) else {
-                            msg_tx
-                                .send(
-                                    "That collection does not contain any playable tracks"
-                                        .to_string(),
-                                )
-                                .ok();
-                            continue;
-                        };
-
-                        sync_collection_queue(&core, &active, &[]);
-                        active_collection = Some(active);
-                        last_finished_track_id = None;
-                        tx_clone.send(PlaybackCommand::PlayTrack(track_id)).ok();
-                    }
-                    PlaybackCommand::PlayFile(path) => {
-                        preparing_track_id = None;
-                        sink = None;
-                        current_track_id = None;
-                        current_file_path = Some(path.clone());
-                        current_duration = 0;
-                        core.set_cur(None);
-                        last_finished_track_id = None;
-                        active_collection = None;
-                        is_paused = false;
-                        elapsed_before_pause = 0;
-                        playback_start = None;
-                        if shuffle_enabled {
-                            shuffle_enabled = false;
-                            shuffle_tx.send(false).ok();
-                        }
-
-                        let Some(handle) = stream_handle.as_ref() else {
-                            msg_tx
-                                .send(
-                                    "No audio output available; waiting for another device"
-                                        .to_string(),
-                                )
-                                .ok();
-                            continue;
-                        };
-                        match sink_from_local_file(
-                            handle,
-                            &path,
-                            fft_processor.clone(),
-                            visualizer_tx.clone(),
-                            visualizer_enabled.clone(),
-                            volume,
-                        ) {
-                            Ok((new_sink, duration)) => {
-                                current_duration = duration;
-                                sink = Some(new_sink);
-                                is_paused = false;
-                                elapsed_before_pause = 0;
-                                playback_start = Some(Instant::now());
-                                last_finished_track_id = None;
-                            }
-                            Err(err) => {
-                                current_file_path = None;
-                                current_duration = 0;
-                                elapsed_before_pause = 0;
-                                playback_start = None;
-                                msg_tx.send(err.to_string()).ok();
-                            }
-                        }
-                    }
-                    PlaybackCommand::Pause => {
-                        preparing_track_id = None;
-                        if !is_paused
-                            && (sink.is_some()
-                                || has_restore_target(&current_track_id, &current_file_path))
-                        {
-                            elapsed_before_pause = current_pos;
-                            is_paused = true;
-                            playback_start = None;
-                            if let Some(ref s) = sink {
-                                s.pause();
-                            }
-                        }
-                    }
-                    PlaybackCommand::Resume => {
-                        if !is_paused {
-                            continue;
-                        }
-
-                        let resume_pos = elapsed_before_pause;
-
-                        let current_track = current_track_id.as_ref().and_then(|id| core.track(id));
-
-                        let Some(handle) = stream_handle.as_ref() else {
-                            if has_restore_target(&current_track_id, &current_file_path) {
-                                is_paused = false;
-                                playback_start = None;
-                                msg_tx
-                                    .send(
-                                        "No audio output available; waiting for another device"
-                                            .to_string(),
-                                    )
-                                    .ok();
-                            }
-                            continue;
-                        };
-
-                        if let Some(track) = current_track.as_ref().filter(|track| track.is_sc()) {
-                            msg_tx
-                                .send("Refreshing YouTube audio stream...".to_string())
-                                .ok();
-
-                            preparing_track_id = Some(track.id.clone());
-
-                            let tx = tx_clone.clone();
-                            let sc_client = Arc::clone(&sc_client);
-                            let handle = handle.clone();
-                            let fft_processor = fft_processor.clone();
-                            let visualizer_tx = visualizer_tx.clone();
-                            let visualizer_enabled = visualizer_enabled.clone();
-                            let track_clone = track.clone();
-
-                            thread::spawn(move || {
-                                let res = prepare_track_sink_at(
-                                    &handle,
-                                    &track_clone,
-                                    &sc_client,
-                                    fft_processor,
-                                    visualizer_tx,
-                                    visualizer_enabled,
-                                    volume,
-                                    resume_pos,
-                                )
-                                .map(|(new_sink, duration)| {
-                                    new_sink.pause();
-                                    (new_sink, duration)
-                                })
-                                .map_err(|e| e.to_string());
-
-                                let _ = tx.send(PlaybackCommand::Prepared(
-                                    res,
-                                    track_clone.id,
-                                    resume_pos,
-                                    false,
-                                    true,
-                                ));
-                            });
-
-                            continue;
-                        }
-
-                        if sink.is_none() {
-                            match restore_playback_on_handle(
-                                handle,
-                                &current_track_id,
-                                &current_file_path,
-                                &core,
-                                &sc_client,
-                                fft_processor.clone(),
-                                visualizer_tx.clone(),
-                                visualizer_enabled.clone(),
-                                volume,
-                                resume_pos,
-                            ) {
-                                Ok(Some((new_sink, duration))) => {
-                                    current_duration = duration;
-                                    sink = Some(new_sink);
-                                    is_paused = false;
-                                    playback_start = Some(Instant::now());
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    msg_tx.send(err.to_string()).ok();
-                                }
-                            }
-                            continue;
-                        }
-
-                        if let Some(ref s) = sink {
-                            is_paused = false;
-                            playback_start = Some(Instant::now());
-                            s.play();
-                        }
-                    }
-                    PlaybackCommand::TogglePause => {
-                        if is_paused {
-                            tx_clone.send(PlaybackCommand::Resume).ok();
-                        } else if sink.is_some()
-                            || has_restore_target(&current_track_id, &current_file_path)
-                        {
-                            preparing_track_id = None;
-                            elapsed_before_pause = current_pos;
-                            is_paused = true;
-                            playback_start = None;
-                            if let Some(ref s) = sink {
-                                s.pause();
-                            }
-                        }
-                    }
-                    PlaybackCommand::Stop => {
-                        preparing_track_id = None;
-                        sink = None;
-                        current_track_id = None;
-                        current_file_path = None;
-                        core.set_cur(None);
-                        is_paused = false;
-                        elapsed_before_pause = 0;
-                        current_duration = 0;
-                        last_finished_track_id = None;
-                        active_collection = None;
-                        if let Ok(mut rpc) = discord_rpc.lock() {
-                            if let Some(rpc) = rpc.as_mut() {
-                                rpc.clear();
-                            }
-                        }
-                        if shuffle_enabled {
-                            shuffle_enabled = false;
-                            shuffle_tx.send(false).ok();
-                        }
-                    }
-                    PlaybackCommand::Enqueue(id) => {
-                        core.enqueue(id);
-                    }
-                    PlaybackCommand::EnqueueMany(ids) => {
-                        for id in ids {
-                            core.enqueue(id);
-                        }
-                    }
-                    PlaybackCommand::ClearQueue => {
-                        core.clear_queue();
-                        queue_before_shuffle = None;
-                        if shuffle_enabled && active_collection.is_none() {
-                            shuffle_enabled = false;
-                            shuffle_tx.send(false).ok();
-                        }
-                    }
-                    PlaybackCommand::VolumeUp => {
-                        volume = (volume + 0.1).min(1.0);
-                        if let Some(ref s) = sink {
-                            s.set_volume(volume);
-                        }
-                        volume_tx.send(volume).ok();
-                    }
-                    PlaybackCommand::VolumeDown => {
-                        volume = (volume - 0.1).max(0.0);
-                        if let Some(ref s) = sink {
-                            s.set_volume(volume);
-                        }
-                        volume_tx.send(volume).ok();
-                    }
-                    PlaybackCommand::ToggleMute => {
-                        if let Some(ref s) = sink {
-                            if s.volume() > 0.0 {
-                                s.set_volume(0.0);
-                            } else {
-                                s.set_volume(volume);
-                            }
-                        }
-                    }
-                    PlaybackCommand::SetVolume(next_volume) => {
-                        volume = next_volume.clamp(0.0, 1.0);
-                        if let Some(ref s) = sink {
-                            s.set_volume(volume);
-                        }
-                        volume_tx.send(volume).ok();
-                    }
-                    PlaybackCommand::SkipForward(secs) => {
-                        let target = (current_pos + secs).min(current_duration);
-                        tx_clone.send(PlaybackCommand::SeekTo(target)).ok();
-                    }
-                    PlaybackCommand::SeekTo(target) => {
-                        let new_pos = if current_duration > 0 {
-                            target.min(current_duration)
-                        } else {
-                            target
-                        };
-
-                        let current_track = current_track_id.as_ref().and_then(|id| core.track(id));
-                        if let Some(track) = current_track.as_ref().filter(|track| track.is_sc()) {
-                            let Some(handle) = stream_handle.as_ref() else {
-                                elapsed_before_pause = new_pos;
-                                playback_start = None;
-                                msg_tx
-                                    .send(
-                                        "No audio output available; waiting for another device"
-                                            .to_string(),
-                                    )
-                                    .ok();
-                                continue;
-                            };
-
-                            msg_tx.send("Seeking YouTube audio...".to_string()).ok();
-
-                            let paused_after_seek = is_paused;
-                            preparing_track_id = Some(track.id.clone());
-                            let tx = tx_clone.clone();
-                            let sc_client = Arc::clone(&sc_client);
-                            let handle = handle.clone();
-                            let fft_processor = fft_processor.clone();
-                            let visualizer_tx = visualizer_tx.clone();
-                            let visualizer_enabled = visualizer_enabled.clone();
-                            let track_clone = track.clone();
-
-                            thread::spawn(move || {
-                                let res = prepare_track_sink_at(
-                                    &handle,
-                                    &track_clone,
-                                    &sc_client,
-                                    fft_processor,
-                                    visualizer_tx,
-                                    visualizer_enabled,
-                                    volume,
-                                    new_pos,
-                                )
-                                .map(|(new_sink, duration)| {
-                                    new_sink.pause();
-                                    (new_sink, duration)
-                                })
-                                .map_err(|e| e.to_string());
-                                let _ = tx.send(PlaybackCommand::Prepared(
-                                    res,
-                                    track_clone.id,
-                                    new_pos,
-                                    paused_after_seek,
-                                    true,
-                                ));
-                            });
-                        } else {
-                            if sink.is_none() {
-                                elapsed_before_pause = new_pos;
-                                playback_start = None;
-
-                                let Some(handle) = stream_handle.as_ref() else {
-                                    if has_restore_target(&current_track_id, &current_file_path) {
-                                        msg_tx
-                                            .send(
-                                                "No audio output available; waiting for another device"
-                                                    .to_string(),
-                                            )
-                                            .ok();
-                                    }
-                                    continue;
-                                };
-
-                                match restore_playback_on_handle(
-                                    handle,
-                                    &current_track_id,
-                                    &current_file_path,
-                                    &core,
-                                    &sc_client,
-                                    fft_processor.clone(),
-                                    visualizer_tx.clone(),
-                                    visualizer_enabled.clone(),
-                                    volume,
-                                    new_pos,
-                                ) {
-                                    Ok(Some((new_sink, duration))) => {
-                                        if is_paused {
-                                            new_sink.pause();
-                                        }
-                                        current_duration = duration;
-                                        sink = Some(new_sink);
-                                        playback_start = if is_paused {
-                                            None
-                                        } else {
-                                            Some(Instant::now())
-                                        };
-                                    }
-                                    Ok(None) => {}
-                                    Err(err) => {
-                                        msg_tx.send(err.to_string()).ok();
-                                    }
-                                }
-                                continue;
-                            }
-
-                            if let Err(err) = seek_current_sink(
-                                &mut sink,
-                                stream_handle.as_ref(),
-                                &current_track_id,
-                                &core,
-                                &sc_client,
-                                fft_processor.clone(),
-                                visualizer_tx.clone(),
-                                visualizer_enabled.clone(),
-                                volume,
-                                new_pos,
-                                &mut current_duration,
-                                &mut elapsed_before_pause,
-                                &mut playback_start,
-                                is_paused,
-                            ) {
-                                msg_tx.send(err.to_string()).ok();
-                            }
-                        }
-                    }
-                    PlaybackCommand::SkipBackward(secs) => {
-                        let target = current_pos.saturating_sub(secs);
-                        tx_clone.send(PlaybackCommand::SeekTo(target)).ok();
-                    }
-                    PlaybackCommand::Next => {
-                        if autoplay && core.q_ids().len() < AUTOPLAY_REFILL_THRESHOLD {
-                            if let Some(seed) =
-                                current_track_id.clone().and_then(|id| core.track(&id))
-                            {
-                                fill_autoplay_queue(&core, &sc_client, &seed);
-                            }
-                        }
-                        let mut next_id = core.dequeue();
-                        if next_id.is_none() {
-                            if let Some(collection) = active_collection.as_mut() {
-                                if repeat_mode == RepeatMode::All {
-                                    collection.restart_cycle(shuffle_enabled);
-                                    sync_collection_queue(&core, collection, &[]);
-                                    next_id = collection.current_id().map(ToOwned::to_owned);
-                                }
-                            } else if repeat_mode == RepeatMode::All {
-                                next_id = current_track_id.clone();
-                            }
-                        }
-                        if let Some(next_id) = next_id {
-                            last_finished_track_id = None;
-                            tx_clone.send(PlaybackCommand::PlayTrack(next_id)).ok();
-                        } else {
-                            preparing_track_id = None;
-                            sink = None;
-                            current_track_id = None;
-                            current_file_path = None;
-                            current_duration = 0;
-                            core.set_cur(None);
-                            last_finished_track_id = None;
-                            is_paused = false;
-                            elapsed_before_pause = 0;
-                            playback_start = None;
-                            msg_tx
-                                .send("playback stopped (no next track)".to_string())
-                                .ok();
-                        }
-                    }
-                    PlaybackCommand::Prev => {
-                        if let Some(current_id) = current_track_id.clone() {
-                            if current_pos > 3 {
-                                if !restart_sink_in_place(
-                                    &sink,
-                                    &mut elapsed_before_pause,
-                                    &mut playback_start,
-                                    &mut is_paused,
-                                ) {
-                                    tx_clone.send(PlaybackCommand::PlayTrack(current_id)).ok();
-                                }
-                            } else if let Some(prev_id) = core.prev_hist(Some(&current_id)) {
-                                tx_clone.send(PlaybackCommand::PlayTrack(prev_id)).ok();
-                            }
-                        }
-                    }
-                    PlaybackCommand::ToggleVisualizer => {
-                        let mut enabled = visualizer_enabled.lock().unwrap();
-                        *enabled = !*enabled;
-                    }
-                    PlaybackCommand::ToggleAutoplay => {
-                        autoplay = !autoplay;
-                        autoplay_tx.send(autoplay).ok();
-                        msg_tx
-                            .send(format!(
-                                "autoplay {}",
-                                if autoplay { "enabled" } else { "disabled" }
-                            ))
-                            .ok();
-                    }
-                    PlaybackCommand::ToggleRepeat => {
-                        repeat_mode = repeat_mode.cycle();
-                        repeat_tx.send(repeat_mode).ok();
-                        msg_tx.send(repeat_mode.label().to_string()).ok();
-                    }
-                    PlaybackCommand::ToggleShuffle => {
-                        if let Some(collection) = active_collection.as_mut() {
-                            shuffle_enabled = !shuffle_enabled;
-                            queue_before_shuffle = None;
-                            let extras = non_collection_queue_ids(&core, collection);
-                            collection.rebuild_order(shuffle_enabled);
-                            sync_collection_queue(&core, collection, &extras);
-                            shuffle_tx.send(shuffle_enabled).ok();
-                            msg_tx
-                                .send(format!(
-                                    "collection shuffle {}",
-                                    if shuffle_enabled { "on" } else { "off" }
-                                ))
-                                .ok();
-                            continue;
-                        }
-                        if autoplay {
-                            msg_tx
-                                .send("shuffle is disabled for autoplay queue".to_string())
-                                .ok();
-                            continue;
-                        }
-                        if shuffle_enabled {
-                            if let Some(original) = queue_before_shuffle.take() {
-                                core.set_queue(original);
-                            }
-                            shuffle_enabled = false;
-                            shuffle_tx.send(false).ok();
-                            msg_tx.send("queue shuffle off".to_string()).ok();
-                            continue;
-                        }
-                        let original = core.q_ids();
-                        if original.len() < 2 {
-                            msg_tx
-                                .send("queue needs at least 2 tracks to shuffle".to_string())
-                                .ok();
-                            continue;
-                        }
-                        queue_before_shuffle = Some(original);
-                        if shuffle_queue(&core) {
-                            shuffle_enabled = true;
-                            shuffle_tx.send(true).ok();
-                            msg_tx.send("queue shuffle on".to_string()).ok();
-                        }
-                    }
-                    PlaybackCommand::SetAutoplay(enabled) => {
-                        autoplay = enabled;
-                        autoplay_tx.send(autoplay).ok();
-                    }
-                    PlaybackCommand::ListDevices => {
-                        let mut devices = Vec::new();
-                        if let Ok(output_devices) = host.output_devices() {
-                            for device in output_devices {
-                                if let Ok(name) = device.name() {
-                                    let is_current = current_device_name.as_ref() == Some(&name);
-                                    devices.push((name, is_current));
-                                }
-                            }
-                        }
-                        devices.sort_by(|a, b| {
-                            if a.1 && !b.1 {
-                                std::cmp::Ordering::Less
-                            } else if !a.1 && b.1 {
-                                std::cmp::Ordering::Greater
-                            } else {
-                                a.0.cmp(&b.0)
-                            }
-                        });
-                        devices_tx.send(devices).ok();
-                    }
-                    PlaybackCommand::SwitchDevice(device_name) => {
-                        let saved_track_id = current_track_id.clone();
-                        let saved_file_path = current_file_path.clone();
-                        let saved_position = current_pos;
-                        let was_playing = !is_paused
-                            && (sink.is_some()
-                                || has_restore_target(&saved_track_id, &saved_file_path));
-
-                        preparing_track_id = None;
-                        sink = None;
-                        stream_handle = None;
-                        _stream = None;
-                        current_device_name = None;
-                        elapsed_before_pause = saved_position;
-                        playback_start = None;
-
-                        match rebuild_output_stream(
-                            &host,
-                            Some(device_name.as_str()),
-                            false,
-                            &core,
-                            &sc_client,
-                            &saved_track_id,
-                            &saved_file_path,
-                            saved_position,
-                            was_playing,
-                            fft_processor.clone(),
-                            visualizer_tx.clone(),
-                            visualizer_enabled.clone(),
-                            volume,
-                        ) {
-                            Ok(recovered) => {
-                                _stream = Some(recovered.stream);
-                                stream_handle = Some(recovered.handle);
-                                current_device_name = Some(recovered.device_name);
-                                sink = recovered.sink;
-                                if sink.is_some() {
-                                    current_duration = recovered.duration;
-                                    is_paused = !was_playing;
-                                    playback_start = if was_playing {
-                                        Some(Instant::now())
-                                    } else {
-                                        None
-                                    };
-                                    last_finished_track_id = None;
-                                }
-                                waiting_for_output_recovery = sink.is_none()
-                                    && restore_target_is_remote(&core, &saved_track_id);
-
-                                if let Some(err) = recovered.restore_error {
-                                    msg_tx.send(err).ok();
-                                }
-                            }
-                            Err(err) => {
-                                msg_tx.send(err.to_string()).ok();
-                            }
-                        }
-                    }
-                    PlaybackCommand::Prepared(
-                        res,
-                        id,
-                        offset,
-                        paused_on_success,
-                        preserve_existing_on_error,
-                    ) => {
-                        if preparing_track_id.as_deref() == Some(id.as_str()) {
-                            preparing_track_id = None;
-                            match res {
-                                Ok((new_sink, duration)) => {
-                                    last_finished_track_id = None;
-                                    current_duration = duration;
-                                    current_track_id = Some(id.clone());
-                                    current_file_path = core
-                                        .track(&id)
-                                        .and_then(|t| t.path.clone())
-                                        .map(|p| p.to_string_lossy().to_string());
-                                    core.set_cur(Some(id.clone()));
-                                    core.add_hist(id);
-                                    sink = Some(new_sink);
-                                    elapsed_before_pause = offset;
-                                    if paused_on_success {
-                                        if let Some(ref s) = sink {
-                                            s.pause();
-                                        }
-                                        is_paused = true;
-                                        playback_start = None;
-                                    } else {
-                                        if let Some(ref s) = sink {
-                                            s.play();
-                                        }
-                                        is_paused = false;
-                                        playback_start = Some(Instant::now());
-                                    }
-                                    msg_tx.send("Playback started".to_string()).ok();
-                                    if let Some(track) =
-                                        core.track(current_track_id.as_ref().unwrap())
-                                    {
-                                        maybe_seed_autoplay_queue(
-                                            &core, &sc_client, &track, autoplay,
-                                        );
-                                        prefetch_next_remote_track(&core, &sc_client);
-                                    }
-                                }
-                                Err(e) => {
-                                    last_finished_track_id = None;
-                                    if !preserve_existing_on_error {
-                                        sink = None;
-                                        playback_start = None;
-                                    }
-                                    msg_tx.send(e).ok();
-                                }
-                            }
-                        }
-                    }
-                    PlaybackCommand::Quit => {
-                        if let Ok(mut rpc) = discord_rpc.lock() {
-                            if let Some(rpc) = rpc.as_mut() {
-                                rpc.clear();
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
+        let state = PlayerState::new(autoplay_initial, stream_handle.is_some(), device_name);
+        AudioDriver {
+            core,
+            sc_client,
+            tx: driver_tx,
+            position: driver_pos,
+            autoplay_tx,
+            repeat_tx,
+            shuffle_tx,
+            volume_tx,
+            devices_tx,
+            msg_tx,
+            host,
+            stream,
+            stream_handle,
+            stream_monitor,
+            teardown: DropWorker::new(),
+            sink: None,
+            fft_processor: Arc::new(Mutex::new(FftProcessor::new(2048))),
+            visualizer_tx,
+            visualizer_enabled: Arc::new(Mutex::new(false)),
+            discord_rpc: crate::discord_rpc::init(),
+            media_session,
+            volume: 1.0,
+            last_device_check: Instant::now(),
+            prepare_seq: 0,
+            state,
         }
+        .run(rx);
     });
 
     PlaybackHandle {
@@ -3016,10 +2018,33 @@ pub fn start_audio_thread(
 #[cfg(test)]
 mod tests {
     use super::{
-        output_recovery_needed, playback_completion_confirmed, OUTPUT_DEVICE_MISSING_GRACE,
-        PLAYBACK_FINISH_DEBOUNCE,
+        try_seek_with_timeout, DropWorker, FfmpegPcmSource, FftProcessor, StreamHeartbeat,
+        StreamMonitor, VisualizerSource, FFMPEG_SAMPLE_RATE, STREAM_HEARTBEAT_STALE_MS,
     };
+    use crate::core::track::Track;
+    use crate::sources::soundcloud::SoundCloudClient;
+    use rodio::dynamic_mixer;
+    use rodio::source::SineWave;
+    use rodio::{Sink, Source};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    pub(crate) fn first_remote_sample(
+        client: &SoundCloudClient,
+        track: &Track,
+    ) -> anyhow::Result<f32> {
+        let stream = client.stream(track)?;
+        FfmpegPcmSource::new(
+            &stream.url,
+            &stream.headers,
+            stream.duration_secs.unwrap_or_default(),
+            0,
+        )?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing first sample"))
+    }
 
     #[test]
     fn ffmpeg_arguments_exclude_cookie_headers() {
@@ -3031,73 +2056,266 @@ mod tests {
     }
 
     #[test]
-    fn playback_completion_waits_for_debounce_when_not_near_track_end() {
-        let now = Instant::now();
-        let mut empty_since = None;
+    fn try_seek_with_timeout_bounds_dead_sink_and_succeeds_when_active() {
+        let (sink, mut queue_rx) = Sink::new_idle();
+        let sink = Arc::new(sink);
+        sink.append(SineWave::new(440.0).take_duration(Duration::from_secs(30)));
+        assert!(queue_rx.next().is_some());
 
-        assert!(!playback_completion_confirmed(
-            true,
-            12,
-            120,
-            &mut empty_since,
-            now,
+        // Without an audio callback pulling from `queue_rx`, Sink::try_seek blocks on
+        // SeekOrder feedback; the bounded helper must return None instead of hanging.
+        let started = Instant::now();
+        assert!(
+            try_seek_with_timeout(&sink, Duration::from_secs(5), Duration::from_millis(50))
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // When the mixer resumes pulling samples, a pending seek completes cleanly.
+        let consumer = std::thread::spawn(move || {
+            for _ in 0..4096 {
+                let _ = queue_rx.next();
+            }
+        });
+        assert!(matches!(
+            try_seek_with_timeout(&sink, Duration::from_secs(2), Duration::from_millis(500)),
+            Some(Ok(()))
         ));
-        assert!(!playback_completion_confirmed(
-            true,
-            12,
-            120,
-            &mut empty_since,
-            now + PLAYBACK_FINISH_DEBOUNCE - Duration::from_millis(1),
-        ));
-        assert!(playback_completion_confirmed(
-            true,
-            12,
-            120,
-            &mut empty_since,
-            now + PLAYBACK_FINISH_DEBOUNCE,
-        ));
+        let _ = consumer.join();
     }
 
     #[test]
-    fn playback_completion_finishes_immediately_near_known_end() {
-        let now = Instant::now();
-        let mut empty_since = None;
+    fn stream_monitor_detects_stalled_heartbeat_after_alive_beats() {
+        let opened_at = Instant::now();
+        let last_beat_ms = Arc::new(AtomicU64::new(0));
+        let beats = Arc::new(AtomicU64::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut heartbeat = StreamHeartbeat {
+            opened_at,
+            last_beat_ms: Arc::clone(&last_beat_ms),
+            beats: Arc::clone(&beats),
+            alive: Arc::clone(&alive),
+            sample_countdown: 0,
+        };
+        let mut monitor = StreamMonitor {
+            opened_at,
+            last_beat_ms: Arc::clone(&last_beat_ms),
+            beats: Arc::clone(&beats),
+            alive: Arc::clone(&alive),
+            source_pulls: Arc::new(AtomicUsize::new(0)),
+            stalled_at_beats: None,
+        };
 
-        assert!(playback_completion_confirmed(
-            true,
-            119,
-            120,
-            &mut empty_since,
-            now,
-        ));
+        assert_eq!(heartbeat.next(), Some(0.0));
+        assert!(monitor.is_alive());
+
+        // Simulate an unplugged device whose callback stopped pulling samples long ago.
+        last_beat_ms.store(0, Ordering::Relaxed);
+        monitor.opened_at = Instant::now() - Duration::from_secs(1);
+        assert!(!monitor.is_alive());
     }
 
     #[test]
-    fn output_recovery_waits_for_sustained_device_loss() {
-        let now = Instant::now();
-        let mut missing_since = None;
-        let devices = vec!["Speakers".to_string()];
+    fn stream_monitor_distinguishes_stalled_source_from_device_failure() {
+        struct StalledSource {
+            pulls_before_stall: usize,
+            pulls_after_stall: usize,
+            entered_stall: Option<mpsc::Sender<()>>,
+            release_stall: mpsc::Receiver<()>,
+        }
 
-        assert!(!output_recovery_needed(
-            true,
-            Some("Headphones"),
-            &devices,
-            &mut missing_since,
-            now,
-        ));
-        assert!(!output_recovery_needed(
-            true,
-            Some("Headphones"),
-            &devices,
-            &mut missing_since,
-            now + OUTPUT_DEVICE_MISSING_GRACE - Duration::from_millis(1),
-        ));
-        assert!(output_recovery_needed(
-            true,
-            Some("Headphones"),
-            &devices,
-            &mut missing_since,
-            now + OUTPUT_DEVICE_MISSING_GRACE,
-        ));
+        impl Iterator for StalledSource {
+            type Item = f32;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.pulls_before_stall > 0 {
+                    self.pulls_before_stall -= 1;
+                    return Some(0.25);
+                }
+                if let Some(entered) = self.entered_stall.take() {
+                    let _ = entered.send(());
+                    let _ = self.release_stall.recv();
+                }
+                if self.pulls_after_stall > 0 {
+                    self.pulls_after_stall -= 1;
+                    return Some(0.25);
+                }
+                None
+            }
+        }
+
+        impl Source for StalledSource {
+            fn current_frame_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> u16 {
+                1
+            }
+            fn sample_rate(&self) -> u32 {
+                FFMPEG_SAMPLE_RATE
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let (mixer_tx, mut mixer_rx) = dynamic_mixer::mixer::<f32>(1, FFMPEG_SAMPLE_RATE);
+        let mut monitor = StreamMonitor::attach_with(|hb| {
+            mixer_tx.add(hb);
+            true
+        });
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (vis_tx, _vis_rx) = mpsc::channel();
+        let source = VisualizerSource::new(
+            StalledSource {
+                pulls_before_stall: 8,
+                pulls_after_stall: 16,
+                entered_stall: Some(entered_tx),
+                release_stall: release_rx,
+            },
+            Arc::new(Mutex::new(FftProcessor::new(2048))),
+            vis_tx,
+            Arc::new(Mutex::new(false)),
+            Some(monitor.source_pulls()),
+        );
+        mixer_tx.add(source);
+
+        let keep_pulling = Arc::new(AtomicBool::new(true));
+        let keep_pulling_bg = Arc::clone(&keep_pulling);
+        let consumer = std::thread::spawn(move || {
+            while keep_pulling_bg.load(Ordering::Acquire) {
+                if mixer_rx.next().is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            mixer_rx
+        });
+
+        // Wait deterministically until the mixer thread is blocked inside StalledSource::next().
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("source should enter stall");
+        assert!(monitor.source_pulls().load(Ordering::Acquire) > 0);
+
+        // Even after heartbeat looks stale past STREAM_HEARTBEAT_STALE_MS, source starvation on a
+        // live mixer must not trigger a false device-disconnection alarm or probe delay.
+        monitor.last_beat_ms.store(0, Ordering::Relaxed);
+        monitor.opened_at = Instant::now() - Duration::from_millis(STREAM_HEARTBEAT_STALE_MS + 500);
+        let check_started = Instant::now();
+        assert!(monitor.is_alive());
+        assert!(check_started.elapsed() < Duration::from_millis(50));
+
+        // Unblock the stalled source and confirm normal heartbeat continues.
+        let beats_before_unblock = monitor.beats.load(Ordering::Acquire);
+        let _ = release_tx.send(());
+        let recover_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < recover_deadline {
+            if monitor.source_pulls().load(Ordering::Acquire) == 0
+                && monitor.beats.load(Ordering::Acquire) > beats_before_unblock
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(monitor.source_pulls().load(Ordering::Acquire), 0);
+        assert!(monitor.beats.load(Ordering::Acquire) > beats_before_unblock);
+        assert!(monitor.is_alive());
+
+        // Now simulate actual device callback failure (no source stall, callback stops pulling).
+        keep_pulling.store(false, Ordering::Release);
+        let mixer_rx = consumer
+            .join()
+            .expect("consumer thread should stop cleanly");
+        monitor.last_beat_ms.store(0, Ordering::Relaxed);
+        monitor.opened_at = Instant::now() - Duration::from_secs(1);
+        assert!(!monitor.is_alive());
+
+        // Dropping the mixer (like cpal tearing down a disconnected device) marks alive = false.
+        drop(mixer_rx);
+        assert!(!monitor.is_alive());
+    }
+
+    #[test]
+    fn drop_worker_tears_down_slow_streams_without_blocking() {
+        struct SlowDrop {
+            entered_drop: mpsc::Sender<()>,
+            release_drop: mpsc::Receiver<()>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                let _ = self.entered_drop.send(());
+                let _ = self.release_drop.recv();
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut worker = DropWorker::new();
+
+        let started = Instant::now();
+        worker.enqueue(SlowDrop {
+            entered_drop: entered_tx,
+            release_drop: release_rx,
+            dropped: Arc::clone(&dropped),
+        });
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker should start dropping item");
+        assert!(!dropped.load(Ordering::Acquire));
+
+        release_tx.send(()).unwrap();
+        drop(worker);
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ffmpeg_source_yields_silence_without_blocking_when_stalled() {
+        use std::collections::VecDeque;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 5 127.0.0.1 > nul"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+        let (_sample_tx, sample_rx) = mpsc::sync_channel::<Vec<f32>>(1);
+        let mut src = FfmpegPcmSource {
+            child,
+            sample_rx,
+            current_chunk: VecDeque::new(),
+            prebuffer: VecDeque::new(),
+            reader_done: Arc::new(AtomicBool::new(false)),
+            idle_since: None,
+            empty_polls: 0,
+            duration: None,
+        };
+
+        let started = Instant::now();
+        for _ in 0..256 {
+            assert_eq!(src.next(), Some(0.0));
+        }
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }
+
+#[cfg(all(test, unix))]
+pub(crate) use tests::first_remote_sample;
