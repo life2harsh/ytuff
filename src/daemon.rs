@@ -626,10 +626,11 @@ fn overlapping_auth_reloads_read_and_commit_in_order() {
     let gate = Mutex::new(());
     let (loaded, first_loaded) = std::sync::mpsc::channel();
     let (release, resume) = std::sync::mpsc::channel();
-    let snapshot = |id: &str| AppConfig {
-        youtube_cookie_header: Some(format!("SID={id}")),
-        youtube_auth_user: Some(id.into()),
-        ..AppConfig::default()
+    let snapshot = |id: &str| {
+        let mut cfg = AppConfig::default();
+        cfg.youtube_cookie_header = Some(format!("SID={id}"));
+        cfg.youtube_auth_user = Some(id.into());
+        cfg
     };
     std::thread::scope(|scope| {
         let first = move || {
@@ -667,12 +668,10 @@ fn concurrent_reloads_commit_one_consistent_session_each() {
         for (quality, account) in [("low", "1"), ("high", "2")] {
             let (client, cfg, start, auth_reload) = (&client, &cfg, &start, &auth_reload);
             scope.spawn(move || {
-                let fresh = AppConfig {
-                    quality: quality.into(),
-                    youtube_cookie_header: Some(format!("SID={account}")),
-                    youtube_auth_user: Some(account.into()),
-                    ..AppConfig::default()
-                };
+                let mut fresh = AppConfig::default();
+                fresh.quality = quality.into();
+                fresh.youtube_cookie_header = Some(format!("SID={account}"));
+                fresh.youtube_auth_user = Some(account.into());
                 start.wait();
                 reload_auth(client, cfg, auth_reload, || Ok(fresh)).unwrap();
             });
@@ -692,11 +691,9 @@ fn concurrent_reloads_commit_one_consistent_session_each() {
 #[cfg(all(test, unix))]
 #[test]
 fn reload_auth_clears_session_without_verification() {
-    let signed_in = AppConfig {
-        youtube_cookie_header: Some("SID=test".into()),
-        youtube_auth_user: Some("1".into()),
-        ..AppConfig::default()
-    };
+    let mut signed_in = AppConfig::default();
+    signed_in.youtube_cookie_header = Some("SID=test".into());
+    signed_in.youtube_auth_user = Some("1".into());
     let client = make_client(&signed_in).unwrap();
     let cfg = Mutex::new(signed_in);
     assert!(client.authenticated());
