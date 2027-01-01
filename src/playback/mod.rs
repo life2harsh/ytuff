@@ -574,19 +574,6 @@ fn prefetch_next_remote_track(core: &Core, sc_client: &Arc<SoundCloudClient>) {
     thread::spawn(move || prefetch_remote_track_bytes(&sc_client, track));
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn first_remote_sample(client: &SoundCloudClient, track: &Track) -> anyhow::Result<f32> {
-    let stream = client.stream(track)?;
-    FfmpegPcmSource::new(
-        &stream.url,
-        &stream.headers,
-        stream.duration_secs.unwrap_or_default(),
-        0,
-    )?
-    .next()
-    .ok_or_else(|| anyhow::anyhow!("Missing first sample"))
-}
-
 pub(crate) fn prefetch_remote_track_bytes(sc_client: &Arc<SoundCloudClient>, track: Track) {
     let _ = sc_client.stream(&track);
 }
@@ -1512,7 +1499,9 @@ impl AudioDriver {
                     self.try_seek_active_sink(0, true),
                     SeekAttempt::Unsupported(_)
                 ) {
-                    self.dispatch(Event::PlayTrack(id, TrackStartMode::InQueue));
+                    if let Some(id) = id {
+                        self.dispatch(Event::PlayTrack(id, TrackStartMode::InQueue));
+                    }
                 }
             }
             Effect::SeedAutoplay { seed_id, sync } => {
@@ -1553,18 +1542,10 @@ impl AudioDriver {
             }
             Effect::UpdateDiscord(id) => self.set_discord(self.core.track(&id).as_ref()),
             Effect::ClearDiscord => self.set_discord(None),
-            Effect::NotifyAutoplay(v) => {
-                let _ = self.autoplay_tx.send(v);
-            }
-            Effect::NotifyRepeat(v) => {
-                let _ = self.repeat_tx.send(v);
-            }
-            Effect::NotifyShuffle(v) => {
-                let _ = self.shuffle_tx.send(v);
-            }
-            Effect::Message(msg) => {
-                let _ = self.msg_tx.send(msg);
-            }
+            Effect::NotifyAutoplay(v) => drop(self.autoplay_tx.send(v)),
+            Effect::NotifyRepeat(v) => drop(self.repeat_tx.send(v)),
+            Effect::NotifyShuffle(v) => drop(self.shuffle_tx.send(v)),
+            Effect::Message(msg) => drop(self.msg_tx.send(msg)),
         }
     }
 
@@ -2033,18 +2014,37 @@ pub fn start_audio_thread(
         msg_rx,
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::{
         try_seek_with_timeout, DropWorker, FfmpegPcmSource, FftProcessor, StreamHeartbeat,
         StreamMonitor, VisualizerSource, FFMPEG_SAMPLE_RATE, STREAM_HEARTBEAT_STALE_MS,
     };
+    use crate::core::track::Track;
+    use crate::sources::soundcloud::SoundCloudClient;
     use rodio::dynamic_mixer;
     use rodio::source::SineWave;
     use rodio::{Sink, Source};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    pub(crate) fn first_remote_sample(
+        client: &SoundCloudClient,
+        track: &Track,
+    ) -> anyhow::Result<f32> {
+        let stream = client.stream(track)?;
+        FfmpegPcmSource::new(
+            &stream.url,
+            &stream.headers,
+            stream.duration_secs.unwrap_or_default(),
+            0,
+        )?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing first sample"))
+    }
 
     #[test]
     fn ffmpeg_arguments_exclude_cookie_headers() {
@@ -2316,3 +2316,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(50));
     }
 }
+
+#[cfg(all(test, unix))]
+pub(crate) use tests::first_remote_sample;

@@ -101,10 +101,17 @@ impl ActiveCollection {
         self.cycle_order = collection_order_from_scope(&self.cycle_scope, shuffle);
     }
 
-    pub(crate) fn restart_cycle(&mut self, shuffle: bool) {
-        self.cycle_scope = self.all_ids.clone();
+    pub(crate) fn restart_cycle(&mut self, shuffle: bool, core: &Core) {
+        self.cycle_scope = live_ids(&self.all_ids, core);
         self.rebuild_order(shuffle);
     }
+}
+
+fn live_ids<'a>(ids: impl IntoIterator<Item = &'a String>, core: &Core) -> Vec<String> {
+    ids.into_iter()
+        .filter(|id| core.track(id).is_some())
+        .cloned()
+        .collect()
 }
 
 fn collection_order_from_scope(scope: &[String], shuffle: bool) -> Vec<String> {
@@ -121,7 +128,7 @@ fn collection_order_from_scope(scope: &[String], shuffle: bool) -> Vec<String> {
 }
 
 fn sync_collection_queue(core: &Core, collection: &ActiveCollection, extras: &[String]) {
-    let mut queue: Vec<String> = collection.cycle_order.iter().skip(1).cloned().collect();
+    let mut queue = live_ids(collection.cycle_order.iter().skip(1), core);
     queue.extend(extras.iter().cloned());
     core.set_queue(queue);
 }
@@ -235,7 +242,7 @@ pub(crate) enum Effect {
     PauseSink,
     DropSink,
     RestoreSink(u64),
-    RestartInPlace(String),
+    RestartInPlace(Option<String>),
     SeedAutoplay {
         seed_id: String,
         sync: bool,
@@ -307,14 +314,13 @@ impl PlayerState {
     }
 
     pub(crate) fn position_at(&self, now: Instant) -> u64 {
-        let pos = if self.has_sink && !self.is_paused {
+        let running = if self.has_sink && !self.is_paused {
             self.playback_start
-                .map_or(self.elapsed_before_pause, |start| {
-                    self.elapsed_before_pause + now.saturating_duration_since(start).as_secs()
-                })
+                .map_or(0, |s| now.saturating_duration_since(s).as_secs())
         } else {
-            self.elapsed_before_pause
+            0
         };
+        let pos = self.elapsed_before_pause + running;
         if self.current_duration > 0 {
             pos.min(self.current_duration)
         } else {
@@ -470,6 +476,21 @@ impl PlayerState {
         effects
     }
 
+    fn clear_active_sink(&mut self, effects: &mut Vec<Effect>) {
+        self.has_sink = false;
+        self.playback_start = None;
+        self.empty_sink_since = None;
+        effects.push(Effect::DropSink);
+    }
+
+    fn stop_finished_sink(&mut self, finished_id: Option<String>, effects: &mut Vec<Effect>) {
+        if finished_id.is_none() {
+            self.current_file_path = None;
+        }
+        self.last_finished_track_id = finished_id;
+        self.clear_active_sink(effects);
+    }
+
     pub(crate) fn complete_advance(&mut self, core: &Core) -> Vec<Effect> {
         let mut effects = Vec::new();
         let Some(kind) = self.pending_advance.take() else {
@@ -488,16 +509,15 @@ impl PlayerState {
                     "playback stopped (no next track)".to_string(),
                 ));
             }
-            (PendingAdvance::TrackFinished, Some(id)) => {
+            (PendingAdvance::TrackFinished, Some(id)) if core.track(&id).is_some() => {
                 self.last_finished_track_id = current_id;
                 self.handle_play_track(id, TrackStartMode::InQueue, core, &mut effects);
             }
-            (PendingAdvance::TrackFinished, None) => {
-                self.last_finished_track_id = current_id;
-                self.has_sink = false;
-                self.playback_start = None;
-                self.empty_sink_since = None;
-                effects.push(Effect::DropSink);
+            (PendingAdvance::TrackFinished, next) => {
+                self.stop_finished_sink(current_id, &mut effects);
+                if let Some(id) = next {
+                    self.handle_play_track(id, TrackStartMode::InQueue, core, &mut effects);
+                }
             }
         }
         effects
@@ -589,12 +609,9 @@ impl PlayerState {
         core.set_cur(Some(id.clone()));
         self.is_paused = false;
         self.elapsed_before_pause = 0;
-        self.playback_start = None;
         self.last_finished_track_id = None;
-        self.empty_sink_since = None;
         self.waiting_for_output_recovery = false;
-        self.has_sink = false;
-        effects.push(Effect::DropSink);
+        self.clear_active_sink(effects);
 
         if !self.has_stream_handle || self.missing_device_since.is_some() {
             self.waiting_for_output_recovery = true;
@@ -661,12 +678,11 @@ impl PlayerState {
                 self.last_finished_track_id = None;
                 self.waiting_for_output_recovery = false;
                 self.current_duration = duration;
-                self.current_file_path = core
-                    .track(&id)
-                    .and_then(|t| t.path)
-                    .map(|p| p.to_string_lossy().to_string());
-                core.set_cur(Some(id.clone()));
-                core.add_hist(id.clone());
+                if let Some(track) = core.track(&id) {
+                    self.current_file_path = track.path.map(|p| p.to_string_lossy().to_string());
+                    core.set_cur(Some(id.clone()));
+                    core.add_hist(id.clone());
+                }
                 self.has_sink = true;
                 self.elapsed_before_pause = offset;
                 self.is_paused = paused;
@@ -778,16 +794,13 @@ impl PlayerState {
 
     fn reset_playback(&mut self, core: &Core, effects: &mut Vec<Effect>) {
         self.preparing_track_id = None;
-        self.has_sink = false;
         self.current_file_path = None;
         self.current_duration = 0;
         core.set_cur(None);
         self.is_paused = false;
         self.elapsed_before_pause = 0;
-        self.playback_start = None;
         self.last_finished_track_id = None;
-        self.empty_sink_since = None;
-        effects.push(Effect::DropSink);
+        self.clear_active_sink(effects);
     }
 
     fn handle_next(&mut self, core: &Core, effects: &mut Vec<Effect>) {
@@ -805,12 +818,13 @@ impl PlayerState {
     }
 
     fn handle_prev(&mut self, now: Instant, core: &Core, effects: &mut Vec<Effect>) {
-        let Some(current_id) = core.cur_id() else {
-            return;
-        };
-        if self.position_at(now) > 3 {
+        let current_id = core.cur_id();
+        if self.position_at(now) > 3 && (current_id.is_some() || self.has_sink) {
             effects.push(Effect::RestartInPlace(current_id));
-        } else if let Some(prev_id) = core.prev_hist(Some(&current_id)) {
+        } else if let Some(prev_id) = current_id
+            .as_deref()
+            .and_then(|id| core.prev_hist(Some(id)))
+        {
             self.handle_play_track(prev_id, TrackStartMode::InQueue, core, effects);
         }
     }
@@ -915,21 +929,33 @@ impl PlayerState {
         }
 
         if playback_finished {
-            let Some(current_id) = core
-                .cur_id()
-                .filter(|id| self.last_finished_track_id.as_deref() != Some(id.as_str()))
-            else {
+            let current_id = core.cur_id();
+            if current_id
+                .as_deref()
+                .is_some_and(|id| self.last_finished_track_id.as_deref() == Some(id))
+            {
                 return;
-            };
+            }
             if self.repeat_mode == RepeatMode::One {
-                self.last_finished_track_id = Some(current_id.clone());
-                self.handle_play_track(current_id, TrackStartMode::InQueue, core, effects);
+                if let Some(id) = current_id {
+                    if core.track(&id).is_none() {
+                        self.stop_finished_sink(Some(id.clone()), effects);
+                    } else {
+                        self.last_finished_track_id = Some(id.clone());
+                    }
+                    self.handle_play_track(id, TrackStartMode::InQueue, core, effects);
+                } else {
+                    self.stop_finished_sink(None, effects);
+                }
                 return;
             }
             self.pending_advance = Some(PendingAdvance::TrackFinished);
-            if self.autoplay && core.q_ids().len() < AUTOPLAY_REFILL_THRESHOLD {
+            if let (true, Some(seed_id)) = (
+                self.autoplay && core.q_ids().len() < AUTOPLAY_REFILL_THRESHOLD,
+                current_id,
+            ) {
                 effects.push(Effect::SeedAutoplay {
-                    seed_id: current_id,
+                    seed_id,
                     sync: true,
                 });
                 return;
@@ -946,7 +972,7 @@ impl PlayerState {
             return None;
         }
         if let Some(collection) = self.active_collection.as_mut() {
-            collection.restart_cycle(self.shuffle_enabled);
+            collection.restart_cycle(self.shuffle_enabled, core);
             sync_collection_queue(core, collection, &[]);
             return collection.current_id().map(ToOwned::to_owned);
         }
@@ -1129,7 +1155,7 @@ mod tests {
         let restart_effects = state.apply(Event::Prev(now + Duration::from_secs(10)), &core);
         assert!(restart_effects
             .iter()
-            .any(|e| matches!(e, Effect::RestartInPlace(id) if id == "a")));
+            .any(|e| matches!(e, Effect::RestartInPlace(Some(id)) if id == "a")));
 
         // Repeat Off with empty queue stops playback on Next.
         let stop_effects = state.apply(Event::Next, &core);
@@ -2048,5 +2074,126 @@ mod tests {
                 was_playing: true,
             }]
         );
+    }
+
+    #[test]
+    fn removing_playing_track_folder_advances_queue_and_sleeps_when_done() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let dir_keep = tempfile::tempdir().unwrap();
+        std::fs::write(dir1.path().join("a.mp3"), b"").unwrap();
+        std::fs::write(dir2.path().join("b.mp3"), b"").unwrap();
+        std::fs::write(dir_keep.path().join("c.mp3"), b"").unwrap();
+
+        let core = Core::new();
+        assert_eq!(
+            core.add_scan_path(dir1.path().to_str().unwrap()).unwrap(),
+            1
+        );
+        assert_eq!(
+            core.add_scan_path(dir2.path().to_str().unwrap()).unwrap(),
+            1
+        );
+        assert_eq!(
+            core.add_scan_path(dir_keep.path().to_str().unwrap())
+                .unwrap(),
+            1
+        );
+        let id_for = |dir: &tempfile::TempDir| {
+            core.ids_local()
+                .into_iter()
+                .find(|id| id.contains(dir.path().to_str().unwrap()))
+                .unwrap()
+        };
+        let id_a = id_for(&dir1);
+        let id_b = id_for(&dir2);
+        let id_c = id_for(&dir_keep);
+
+        let mut state = PlayerState::new(false, true, Some("Speakers".to_string()));
+        let now = Instant::now();
+        core.enqueue(id_b.clone());
+        start_and_prepare(&mut state, &core, &id_a, 10, now);
+
+        // Removing the folder of the currently playing song triggers purge_dead(), which clears
+        // core.cur_id() while keeping queued tracks from other folders.
+        core.remove_scan_path(0).unwrap();
+        assert_eq!(core.cur_id(), None);
+        assert!(core.track(&id_a).is_none());
+        assert_eq!(core.q_ids(), vec![id_b.clone()]);
+
+        // Prev after 3s still restarts the active sink even when cur_id was cleared.
+        let prev_effects = state.apply(Event::Prev(now + Duration::from_secs(5)), &core);
+        assert_eq!(prev_effects, vec![Effect::RestartInPlace(None)]);
+
+        // When the playing track ends, playback must still advance to the next queued track.
+        let advance_effects = state.apply(
+            Event::Tick {
+                now: now + Duration::from_secs(10),
+                sink_empty: true,
+                available_devices: None,
+                stream_alive: true,
+            },
+            &core,
+        );
+        assert_eq!(core.cur_id().as_deref(), Some(id_b.as_str()));
+        assert!(advance_effects
+            .iter()
+            .any(|e| matches!(e, Effect::Prepare { id, .. } if id == &id_b)));
+        state.apply(
+            Event::Prepared {
+                id: id_b.clone(),
+                offset: 0,
+                paused: false,
+                preserve_on_error: false,
+                result: Ok(10),
+                now: now + Duration::from_secs(10),
+            },
+            &core,
+        );
+
+        // RepeatOne stops cleanly instead of advancing or polling when the playing folder vanishes.
+        state.apply(Event::ToggleRepeat, &core);
+        state.apply(Event::ToggleRepeat, &core);
+        assert_eq!(state.repeat_mode, RepeatMode::One);
+        core.enqueue(id_c.clone());
+        core.remove_scan_path(0).unwrap();
+        assert_eq!(core.cur_id(), None);
+        let repeat_one_end = state.apply(
+            Event::Tick {
+                now: now + Duration::from_secs(20),
+                sink_empty: true,
+                available_devices: None,
+                stream_alive: true,
+            },
+            &core,
+        );
+        assert_eq!(repeat_one_end, vec![Effect::DropSink]);
+        assert!(!state.has_sink);
+        assert!(!state.needs_polling());
+        assert!(!state.has_restore_target(&core));
+        assert_eq!(core.q_ids(), vec![id_c.clone()]);
+
+        // RepeatOff with an empty queue after folder removal also drops the sink and lets the loop
+        // sleep without trying to restart the removed file on a later device rebuild.
+        core.clear_queue();
+        state.apply(Event::ToggleRepeat, &core);
+        assert_eq!(state.repeat_mode, RepeatMode::Off);
+        start_and_prepare(&mut state, &core, &id_c, 10, now + Duration::from_secs(25));
+        core.remove_scan_path(0).unwrap();
+        let finish_effects = state.apply(
+            Event::Tick {
+                now: now + Duration::from_secs(35),
+                sink_empty: true,
+                available_devices: None,
+                stream_alive: true,
+            },
+            &core,
+        );
+        assert_eq!(finish_effects, vec![Effect::DropSink]);
+        assert!(!state.has_sink);
+        assert!(!state.needs_polling());
+        assert!(!state.has_restore_target(&core));
+        let (_pos, was_playing) = state.begin_output_rebuild(now + Duration::from_secs(40), &core);
+        assert!(!was_playing);
     }
 }
